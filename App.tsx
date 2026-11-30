@@ -1172,7 +1172,13 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          return parsed.filter(b => b && b.id && Array.isArray(b.prompts));
+          return parsed
+            .filter(b => b && b.id && Array.isArray(b.prompts))
+            .map(b => ({
+              ...b,
+              prompts: b.prompts.filter((p: any) => p && typeof p.text === 'string' && p.text.trim().length > 0)
+            }))
+            .filter(b => b.prompts.length > 0);
         }
       }
     } catch (e) {
@@ -2506,7 +2512,9 @@ export default function App() {
 
     try {
       const history: HistoricalPrompt[] = batches.flatMap(batch => 
-        batch.prompts.map(p => ({ text: p.text }))
+        batch.prompts
+          .filter(p => p.text && p.text.trim().length > 0)
+          .map(p => ({ text: p.text }))
       );
       
       const effectiveOptions = {
@@ -2520,9 +2528,14 @@ export default function App() {
         return generateStockPrompts(passedOptions, keyRecord.key, history, keyRecord.provider, false, 0, onAttempt);
       }, undefined, false, 'generating');
 
-      const newPrompts: GeneratedPrompt[] = results.map((r, rIdx) => ({
+      const validResults = results.filter(r => r && typeof r.text === 'string' && r.text.trim().length > 0);
+      if (validResults.length === 0) {
+        throw new Error('The AI returned empty prompt text. Please retry or check your API key quota.');
+      }
+
+      const newPrompts: GeneratedPrompt[] = validResults.map((r, rIdx) => ({
         id: crypto.randomUUID(),
-        text: r.text,
+        text: r.text.trim(),
         copied: false,
         isMasterClone: rIdx === 0
       }));

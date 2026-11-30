@@ -1256,7 +1256,11 @@ export const generateStockPrompts = async (
 
     // --- 7. DIVERGENCE (HISTORY & VARIATION) ---
     // Increase history tracking to 100 to prevent long-term loops
-    const recentPrompts = sessionHistory.slice(0, 25).map(h => h.text.substring(0, 55));
+    const recentPrompts = sessionHistory
+      .map(h => (h?.text || '').trim())
+      .filter(t => t.length > 12)
+      .slice(0, 25)
+      .map(t => t.substring(0, 55));
     const divergenceInstruction = recentPrompts.length > 0 
       ? `DIVERGENCE & CONCEPT-CLOSE VARIATION RULE:
          - Avoid repeating these recent outputs verbatim: ${recentPrompts.join(" | ")}
@@ -1772,7 +1776,8 @@ export const generateStockPrompts = async (
 
     ${divergenceInstruction}
 
-    Generate JSON with "prompts" array containing "text".
+    Return ONLY valid JSON matching this exact structure (every item MUST be an object with a non-empty "text" string):
+    {"prompts": [{"text": "Full descriptive prompt 1..."}, {"text": "Full descriptive prompt 2..."}]}
     `;
 
     let rawText = "";
@@ -2014,27 +2019,64 @@ export const generateStockPrompts = async (
     } else {
       const firstBrace = rawText.indexOf('{');
       const lastBrace = rawText.lastIndexOf('}');
-      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+      const firstBracket = rawText.indexOf('[');
+      const lastBracket = rawText.lastIndexOf(']');
+      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace && (firstBracket === -1 || firstBrace < firstBracket)) {
         jsonString = rawText.substring(firstBrace, lastBrace + 1);
+      } else if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+        jsonString = rawText.substring(firstBracket, lastBracket + 1);
       }
     }
     
     const result = JSON.parse(jsonString.trim());
+    const rawList: any[] = Array.isArray(result)
+      ? result
+      : Array.isArray(result?.prompts)
+        ? result.prompts
+        : Array.isArray(result?.results)
+          ? result.results
+          : Array.isArray(result?.items)
+            ? result.items
+            : Array.isArray(result?.data)
+              ? result.data
+              : typeof result?.text === 'string'
+                ? [{ text: result.text }]
+                : typeof result?.prompt === 'string'
+                  ? [{ text: result.prompt }]
+                  : [];
 
-    return result.prompts.map((p: any) => {
-      let rawPText = (p.text || '').trim();
-      rawPText = rawPText.replace(/^["']|["']$/g, '');
+    const extractPromptString = (item: any): string => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return '';
+      const direct = item.text ?? item.prompt ?? item.description ?? item.content ?? item.value ?? item.output;
+      if (typeof direct === 'string' && direct.trim().length > 0) return direct;
+      const longestString = Object.values(item)
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 15)
+        .sort((a, b) => b.length - a.length)[0];
+      return longestString || '';
+    };
 
-      const cleanedText = sanitizeGeneratedPrompt(rawPText, {
-        isAbstractGraphicBackground,
-        isHumanSubject,
-        isOutdoorScene
-      });
+    const parsedPrompts = rawList
+      .map((p: any) => {
+        let rawPText = extractPromptString(p).trim();
+        rawPText = rawPText.replace(/^["']|["']$/g, '').trim();
+        if (!rawPText) return null;
 
-      return {
-        text: cleanedText
-      };
-    });
+        const cleanedText = sanitizeGeneratedPrompt(rawPText, {
+          isAbstractGraphicBackground,
+          isHumanSubject,
+          isOutdoorScene
+        }).trim();
+
+        return cleanedText.length > 0 ? { text: cleanedText } : null;
+      })
+      .filter((item): item is { text: string } => item !== null);
+
+    if (parsedPrompts.length === 0) {
+      throw new Error(`Model returned empty prompt output (${provider.toUpperCase()}). Switching to next model or API key.`);
+    }
+
+    return parsedPrompts;
   } catch (error: any) {
     console.warn("Generation Error:", error);
     const formatted = formatApiErrorMessage(error, provider);
