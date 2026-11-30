@@ -1,0 +1,319 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private profile record for an authenticated Prompt Master user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name shown in the account menu."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified email address of the user (PII, owner-read only)."
+        },
+        "photoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Avatar URL from the identity provider."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "email", "photoURL", "createdAt", "updatedAt"]
+    },
+    "SavedPrompt": {
+      "title": "Saved Prompt",
+      "description": "An individual generated microstock prompt belonging to a user and grouped by batchId.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for the prompt document."
+        },
+        "batchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifier grouping prompts generated in the same run."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this prompt."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 5000,
+          "description": "Full generated commercial stock prompt text."
+        },
+        "copied": {
+          "type": "boolean",
+          "description": "Whether the user has copied this prompt."
+        },
+        "isMasterClone": {
+          "type": "boolean",
+          "description": "Whether this prompt is the primary master prompt in its batch."
+        },
+        "batchTimestamp": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp of the parent generation batch for ordering."
+        },
+        "orderIndex": {
+          "type": "number",
+          "description": "Zero-based index of the prompt within its batch."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the prompt was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the prompt was last modified."
+        }
+      },
+      "required": [
+        "id",
+        "batchId",
+        "ownerId",
+        "text",
+        "copied",
+        "isMasterClone",
+        "batchTimestamp",
+        "orderIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EncryptedApiKey": {
+      "title": "Encrypted API Key",
+      "description": "Client-side AES-256-GCM encrypted API key bound via AAD to the owning userId. Plaintext keys are never stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for the encrypted API key record."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this encrypted key."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["gemini", "groq", "mistral", "openrouter"],
+          "maxLength": 20,
+          "description": "AI engine provider name."
+        },
+        "encryptedKey": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 1024,
+          "description": "Base64-encoded AES-256-GCM ciphertext of the API key."
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "description": "Base64-encoded 96-bit initialization vector."
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "description": "Base64-encoded 128-bit PBKDF2 salt."
+        },
+        "keyMask": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "description": "Non-sensitive masked display preview of the key."
+        },
+        "encryptionVersion": {
+          "type": "number",
+          "description": "Encryption scheme version (1 = PBKDF2-SHA256 + AES-256-GCM with UID AAD)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["untested", "valid", "invalid"],
+          "maxLength": 20,
+          "description": "Last verified health status of the API key."
+        },
+        "addedAt": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp when the key was added."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the encrypted key was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the key status was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "provider",
+        "encryptedKey",
+        "iv",
+        "salt",
+        "keyMask",
+        "encryptionVersion",
+        "status",
+        "addedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceSettings": {
+      "title": "Workspace Settings",
+      "description": "Per-user synced prompt builder options, active/locked field toggles, Auto-Run preference, and display settings stored as native Firestore maps.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns these workspace settings."
+        },
+        "options": {
+          "type": "object",
+          "description": "Native map of prompt parameter selections (subject, lighting, model, quantity, etc.)."
+        },
+        "activeFields": {
+          "type": "object",
+          "description": "Native boolean map indicating enabled prompt parameter toggles."
+        },
+        "lockedFields": {
+          "type": "object",
+          "description": "Native boolean map indicating locked prompt parameters."
+        },
+        "autoRunMode": {
+          "type": "boolean",
+          "description": "Whether Auto-Run Mode is enabled."
+        },
+        "isAdvanced": {
+          "type": "boolean",
+          "description": "Whether Advanced Mode is active."
+        },
+        "activeKeyId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Selected active API key ID (or empty string if none)."
+        },
+        "isDarkMode": {
+          "type": "boolean",
+          "description": "Dark theme preference."
+        },
+        "viewScale": {
+          "type": "string",
+          "enum": ["compact", "normal", "large"],
+          "maxLength": 16,
+          "description": "Card display density scale."
+        },
+        "promptLayout": {
+          "type": "string",
+          "enum": ["auto", "single", "grid"],
+          "maxLength": 16,
+          "description": "Prompt cards layout mode."
+        },
+        "isCompactMode": {
+          "type": "boolean",
+          "description": "Whether compact prompt preview mode is enabled."
+        },
+        "canvasBackground": {
+          "type": "string",
+          "enum": ["none", "dots", "grid"],
+          "maxLength": 16,
+          "description": "Workspace canvas background pattern."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were first saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "options",
+        "activeFields",
+        "lockedFields",
+        "autoRunMode",
+        "isAdvanced",
+        "activeKeyId",
+        "isDarkMode",
+        "viewScale",
+        "promptLayout",
+        "isCompactMode",
+        "canvasBackground",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private per-user profile document storing account metadata and acting as the Master Gate parent for all user data."
+    },
+    "/users/{userId}/prompts/{promptId}": {
+      "schema": { "$ref": "#/entities/SavedPrompt" },
+      "description": "Individual generated prompts saved to the signed-in user's account, grouped by batchId."
+    },
+    "/users/{userId}/apiKeys/{keyId}": {
+      "schema": { "$ref": "#/entities/EncryptedApiKey" },
+      "description": "AES-256-GCM encrypted user API keys strictly isolated to the verified owner."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "User prompt builder parameters and workspace preferences stored at fixed doc ID 'workspace'."
+    }
+  }
+}

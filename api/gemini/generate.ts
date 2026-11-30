@@ -8,6 +8,13 @@ const DEPRECATED_MODELS = new Set([
   "gemini-3.8-flash",
 ]);
 
+function redactSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/\b(AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z._-]{10,}|gsk_[0-9A-Za-z_-]{10,}|sk-or-v1-[0-9A-Za-z_-]{10,})\b/g, "[REDACTED]");
+}
+
 function isKeyAuthFailure(msgLower: string, status: number): boolean {
   return (
     status === 401 ||
@@ -40,7 +47,8 @@ export default async function handler(req: any, res: any) {
 
     const isVertexKey = keyToUse.startsWith("AQ.");
     const rawModel = typeof model === "string" ? model.trim() : "";
-    const normalizedModel = !rawModel || DEPRECATED_MODELS.has(rawModel) ? "gemini-2.5-flash" : rawModel;
+    const safeRawModel = /^[a-zA-Z0-9._-]{1,80}$/.test(rawModel) ? rawModel : "";
+    const normalizedModel = !safeRawModel || DEPRECATED_MODELS.has(safeRawModel) ? "gemini-2.5-flash" : safeRawModel;
 
     const candidateModels = Array.from(
       new Set(
@@ -53,11 +61,13 @@ export default async function handler(req: any, res: any) {
 
     const standardEndpoint = (m: string) => ({
       isVertex: false,
-      url: `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(keyToUse)}`,
+      url: `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": keyToUse } as Record<string, string>,
     });
     const vertexEndpoint = (m: string) => ({
       isVertex: true,
       url: `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${m}:generateContent?key=${encodeURIComponent(keyToUse)}`,
+      headers: { "Content-Type": "application/json" } as Record<string, string>,
     });
 
     const endpoints = isVertexKey
@@ -90,7 +100,7 @@ export default async function handler(req: any, res: any) {
 
         const response = await fetch(ep.url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: ep.headers,
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: systemPrompt }] }],
             generationConfig,
@@ -134,12 +144,12 @@ export default async function handler(req: any, res: any) {
     }
 
     if (!success) {
-      res.status(lastStatus).json({ error: lastErrMsg });
+      res.status(lastStatus).json({ error: redactSecrets(lastErrMsg) });
       return;
     }
 
     res.status(200).json({ text: rawText, model: usedModel });
   } catch (error: any) {
-    res.status(500).json({ error: error?.message || "Gemini generation failed" });
+    res.status(500).json({ error: redactSecrets(error?.message || "Gemini generation failed") });
   }
 }

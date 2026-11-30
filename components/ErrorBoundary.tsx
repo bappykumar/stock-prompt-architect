@@ -72,7 +72,16 @@ export class ErrorBoundary extends Component<Props, State> {
             </div>
 
             <p className="text-sm text-slate-400 font-medium leading-relaxed">
-              A critical error was intercepted by the system runtime. This usually occurs due to an unstable API connection or corrupted session states.
+              {(() => {
+                const msg = this.state.error?.message || '';
+                if (msg.includes('Quota exceeded')) {
+                  return 'Your daily cloud database quota has been reached. Quota resets automatically tomorrow.';
+                }
+                if (msg.includes('Missing or insufficient permissions')) {
+                  return 'A cloud database permission error occurred. Try reloading or signing out and back in.';
+                }
+                return 'A critical error was intercepted by the system runtime. This usually occurs due to an unstable API connection or corrupted session states.';
+              })()}
             </p>
 
             {/* Error Details */}

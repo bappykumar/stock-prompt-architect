@@ -16,6 +16,24 @@ import {
 import { PromptOptions, GeneratedPrompt, PromptBatch, HistoricalPrompt, ApiKeyRecord } from './types';
 import { generateStockPrompts, testApiKey, analyzeReferenceAndSuggestSettings, formatApiErrorMessage, stripColorDescriptors, stripBiometricDescriptors } from './services/geminiService';
 import { QUICK_START_PRESETS } from './presets';
+import { onAuthStateChanged, signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
+import { auth, googleProvider } from './firebase';
+import {
+  ensureUserProfile,
+  subscribeUserPrompts,
+  savePromptBatchesToCloud,
+  markPromptCopiedInCloud,
+  markAllPromptsCopiedInCloud,
+  deletePromptsFromCloud,
+  subscribeUserApiKeys,
+  saveApiKeysToCloud,
+  updateApiKeyStatusInCloud,
+  deleteApiKeysFromCloud,
+  subscribeWorkspaceSettings,
+  saveWorkspaceSettingsToCloud,
+  sanitizeFirestoreId,
+} from './services/promptCloudService';
+import { AuthAccountMenu } from './components/AuthAccountMenu';
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
@@ -1187,6 +1205,20 @@ export default function App() {
     return [];
   });
 
+  const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
+  const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
+  const [pendingLocalBatches, setPendingLocalBatches] = useState<PromptBatch[]>([]);
+  const [pendingLocalKeys, setPendingLocalKeys] = useState<ApiKeyRecord[]>([]);
+  const [isImportingLocalToCloud, setIsImportingLocalToCloud] = useState<boolean>(false);
+  const authUserRef = useRef<FirebaseUser | null>(null);
+  const isProfileReadyRef = useRef<boolean>(false);
+  const isApplyingCloudSettingsRef = useRef<boolean>(false);
+  const hasLoadedCloudSettingsRef = useRef<boolean>(false);
+  const batchesRef = useRef<PromptBatch[]>(batches);
+  batchesRef.current = batches;
+
   const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>(() => {
     try {
       const saved = safeLocalStorage.getItem('user_api_keys');
@@ -1440,6 +1472,8 @@ export default function App() {
     maxAttempts: number;
     failedKeys: string[];
     statusMessage: string | null;
+    startedAt: number | null;
+    events: Array<{ id: number; text: string; tone: 'active' | 'switch' | 'retry' | 'warn' }>;
   }>({
     visible: false,
     stage: 'generating',
@@ -1452,8 +1486,11 @@ export default function App() {
     attempt: 1,
     maxAttempts: 2,
     failedKeys: [],
-    statusMessage: null
+    statusMessage: null,
+    startedAt: null,
+    events: []
   });
+  const [trackerElapsedMs, setTrackerElapsedMs] = useState(0);
   const [loadingStepIdx, setLoadingStepIdx] = useState(0);
   const [isAllCopied, setIsAllCopied] = useState(false);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
@@ -1463,7 +1500,7 @@ export default function App() {
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [configActiveTab, setConfigActiveTab] = useState<'api' | 'preferences'>('api');
+  const [configActiveTab, setConfigActiveTab] = useState<'api' | 'preferences' | 'account'>('api');
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
   const [isClearPromptsConfirmOpen, setIsClearPromptsConfirmOpen] = useState(false);
   const [testAllSummary, setTestAllSummary] = useState<{valid: number, invalid: number, total: number} | null>(null);
@@ -1482,6 +1519,20 @@ export default function App() {
   const [referenceImage, setReferenceImage] = useState<File | null>(null);
   const [referenceImageUrl, setReferenceImageUrl] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+
+  useEffect(() => {
+    const isMonitorOpen = isGenerating || isAnalyzing || apiTrackerState.visible;
+    if (!isMonitorOpen) {
+      setTrackerElapsedMs(0);
+      return;
+    }
+    const anchor = apiTrackerState.startedAt || Date.now();
+    setTrackerElapsedMs(Math.max(0, Date.now() - anchor));
+    const timerId = window.setInterval(() => {
+      setTrackerElapsedMs(Math.max(0, Date.now() - anchor));
+    }, 100);
+    return () => window.clearInterval(timerId);
+  }, [isGenerating, isAnalyzing, apiTrackerState.visible, apiTrackerState.startedAt]);
   const [lastUsedReference, setLastUsedReference] = useState<{
     mode: 'text' | 'image' | 'both' | null;
     value: string | null;
@@ -1578,16 +1629,409 @@ export default function App() {
   }, [isModalOpen, isVaultModalOpen, isResetConfirmOpen, isClearPromptsConfirmOpen, isClearApiConfirmOpen, addToast]);
 
   useEffect(() => {
-    safeLocalStorage.setItem('prompt_mode', isAdvanced ? 'advanced' : 'basic');
-  }, [isAdvanced]);
+    if (authReady && !authUser) {
+      safeLocalStorage.setItem('prompt_mode', isAdvanced ? 'advanced' : 'basic');
+    }
+  }, [isAdvanced, authUser, authReady]);
 
   useEffect(() => {
-    safeLocalStorage.setItem('prompt_options', JSON.stringify(options));
-  }, [options]);
+    if (authReady && !authUser) {
+      safeLocalStorage.setItem('prompt_options', JSON.stringify(options));
+    }
+  }, [options, authUser, authReady]);
 
   useEffect(() => {
-    safeLocalStorage.setItem('prompt_session_history', JSON.stringify(batches));
-  }, [batches]);
+    if (authReady && !authUser) {
+      safeLocalStorage.setItem('prompt_session_history', JSON.stringify(batches));
+    }
+  }, [batches, authUser, authReady]);
+
+  const formatCloudError = useCallback((err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (raw.includes('Quota exceeded')) {
+      return 'Daily cloud database quota exceeded. It will reset tomorrow; your data remains active in this session.';
+    }
+    return 'Cloud sync encountered an issue. Please check your connection or sign in again.';
+  }, []);
+
+  useEffect(() => {
+    let unsubscribePrompts: (() => void) | null = null;
+    let unsubscribeKeys: (() => void) | null = null;
+    let unsubscribeSettings: (() => void) | null = null;
+    let isCancelled = false;
+
+    const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+      if (unsubscribePrompts) {
+        unsubscribePrompts();
+        unsubscribePrompts = null;
+      }
+      if (unsubscribeKeys) {
+        unsubscribeKeys();
+        unsubscribeKeys = null;
+      }
+      if (unsubscribeSettings) {
+        unsubscribeSettings();
+        unsubscribeSettings = null;
+      }
+
+      authUserRef.current = user;
+      setAuthUser(user);
+      setAuthReady(true);
+
+      if (!user) {
+        isProfileReadyRef.current = false;
+        hasLoadedCloudSettingsRef.current = false;
+        setIsCloudSyncing(false);
+        setPendingLocalBatches([]);
+        setPendingLocalKeys([]);
+        return;
+      }
+
+      // Capture unsynced local guest prompts & local API keys created before sign-in
+      const lastUid = safeLocalStorage.getItem('prompt_last_uid');
+      let guestBatches: PromptBatch[] = [];
+      let guestKeys: ApiKeyRecord[] = [];
+      if (!lastUid) {
+        try {
+          const rawLocal = safeLocalStorage.getItem('prompt_session_history');
+          if (rawLocal) {
+            const parsed = JSON.parse(rawLocal);
+            if (Array.isArray(parsed)) {
+              guestBatches = parsed
+                .filter((b: any) => b && b.id && Array.isArray(b.prompts))
+                .map((b: any) => ({
+                  id: sanitizeFirestoreId(b.id),
+                  timestamp: typeof b.timestamp === 'number' ? b.timestamp : Date.now(),
+                  prompts: b.prompts
+                    .filter((p: any) => p && typeof p.text === 'string' && p.text.trim().length > 0)
+                    .map((p: any) => ({
+                      id: sanitizeFirestoreId(p.id),
+                      text: p.text.trim(),
+                      copied: Boolean(p.copied),
+                      isMasterClone: Boolean(p.isMasterClone),
+                    })),
+                }))
+                .filter((b: PromptBatch) => b.prompts.length > 0);
+            }
+          }
+        } catch {
+          guestBatches = [];
+        }
+
+        try {
+          const rawLocalKeys = safeLocalStorage.getItem('user_api_keys');
+          if (rawLocalKeys) {
+            const parsedKeys = JSON.parse(rawLocalKeys);
+            if (Array.isArray(parsedKeys)) {
+              guestKeys = parsedKeys
+                .filter((k: any) => k && typeof k.key === 'string' && k.key.trim().length > 0)
+                .map((k: any) => ({
+                  id: sanitizeFirestoreId(k.id),
+                  provider:
+                    k.provider === 'groq' || k.provider === 'mistral' || k.provider === 'openrouter'
+                      ? k.provider
+                      : 'gemini',
+                  key: k.key.trim(),
+                  status: k.status === 'valid' || k.status === 'invalid' ? k.status : 'untested',
+                  addedAt: typeof k.addedAt === 'number' && Number.isFinite(k.addedAt) ? k.addedAt : Date.now(),
+                }));
+            }
+          }
+        } catch {
+          guestKeys = [];
+        }
+      }
+
+      safeLocalStorage.setItem('prompt_last_uid', user.uid);
+      setIsCloudSyncing(true);
+      hasLoadedCloudSettingsRef.current = false;
+
+      try {
+        await ensureUserProfile(user);
+        if (isCancelled) return;
+        isProfileReadyRef.current = true;
+      } catch (err) {
+        if (isCancelled) return;
+        setIsCloudSyncing(false);
+        addToast(formatCloudError(err), 'error', 5000);
+        return;
+      }
+
+      unsubscribePrompts = subscribeUserPrompts(
+        user.uid,
+        (cloudBatches) => {
+          if (isCancelled) return;
+          setBatches(cloudBatches);
+          setIsCloudSyncing(false);
+
+          if (guestBatches.length > 0) {
+            const existingIds = new Set(cloudBatches.flatMap((b) => b.prompts.map((p) => p.id)));
+            const remainingGuest = guestBatches
+              .map((b) => ({
+                ...b,
+                prompts: b.prompts.filter((p) => !existingIds.has(p.id)),
+              }))
+              .filter((b) => b.prompts.length > 0);
+            setPendingLocalBatches(remainingGuest);
+            guestBatches = [];
+          }
+        },
+        (err) => {
+          if (isCancelled) return;
+          setIsCloudSyncing(false);
+          addToast(formatCloudError(err), 'error', 5000);
+        }
+      );
+
+      unsubscribeKeys = subscribeUserApiKeys(
+        user.uid,
+        (cloudKeys) => {
+          if (isCancelled) return;
+          // Preserve transient in-flight 'testing' status on UI while keeping decrypted cloud keys in memory only
+          const testingIds = new Set(
+            apiKeysRef.current.filter((k) => k.status === 'testing').map((k) => k.id)
+          );
+          const mergedCloudKeys = cloudKeys.map((ck) =>
+            testingIds.has(ck.id) ? { ...ck, status: 'testing' as const } : ck
+          );
+          apiKeysRef.current = mergedCloudKeys;
+          setApiKeys(mergedCloudKeys);
+
+          if (mergedCloudKeys.length > 0 && !mergedCloudKeys.some((k) => k.id === activeKeyIdRef.current)) {
+            activeKeyIdRef.current = mergedCloudKeys[0].id;
+            setActiveKeyId(mergedCloudKeys[0].id);
+          } else if (mergedCloudKeys.length === 0) {
+            activeKeyIdRef.current = '';
+            setActiveKeyId('');
+          }
+
+          if (guestKeys.length > 0) {
+            const existingCloudKeyStrings = new Set(cloudKeys.map((k) => k.key.trim()));
+            const remainingGuestKeys = guestKeys.filter((k) => !existingCloudKeyStrings.has(k.key.trim()));
+            setPendingLocalKeys(remainingGuestKeys);
+            guestKeys = [];
+            if (remainingGuestKeys.length === 0) {
+              // All local keys are already encrypted in cloud — wipe plaintext from localStorage
+              safeLocalStorage.removeItem('user_api_keys');
+              safeLocalStorage.removeItem('user_gemini_api_key');
+            }
+          } else {
+            // Never retain plaintext API keys in localStorage when signed in
+            safeLocalStorage.removeItem('user_api_keys');
+            safeLocalStorage.removeItem('user_gemini_api_key');
+          }
+        },
+        (err) => {
+          if (isCancelled) return;
+          addToast(formatCloudError(err), 'error', 5000);
+        }
+      );
+
+      unsubscribeSettings = subscribeWorkspaceSettings(
+        user.uid,
+        (cloudSettings) => {
+          if (isCancelled) return;
+          if (!cloudSettings) {
+            // First sign-in with no saved cloud settings yet: seed cloud from current workspace settings
+            hasLoadedCloudSettingsRef.current = true;
+            saveWorkspaceSettingsToCloud(user.uid, {
+              options,
+              activeFields: options.activeFields || {},
+              lockedFields: options.lockedFields || {},
+              autoRunMode,
+              isAdvanced,
+              activeKeyId: activeKeyIdRef.current || '',
+              isDarkMode,
+              viewScale,
+              promptLayout,
+              isCompactMode,
+              canvasBackground,
+            }).catch((err) => {
+              addToast(formatCloudError(err), 'error', 4000);
+            });
+            return;
+          }
+
+          isApplyingCloudSettingsRef.current = true;
+          hasLoadedCloudSettingsRef.current = true;
+
+          setOptions((prev) => {
+            const merged = {
+              ...prev,
+              ...cloudSettings.options,
+              activeFields: {
+                ...prev.activeFields,
+                ...cloudSettings.activeFields,
+              },
+              lockedFields: {
+                ...prev.lockedFields,
+                ...cloudSettings.lockedFields,
+              },
+            };
+            if (!OPTIONS.model.some((m) => m.value === merged.model)) {
+              merged.model = 'gemini-2.5-flash';
+            }
+            return merged;
+          });
+          setAutoRunMode(cloudSettings.autoRunMode);
+          setIsAdvanced(cloudSettings.isAdvanced);
+          setIsDarkMode(cloudSettings.isDarkMode);
+          setViewScale(cloudSettings.viewScale);
+          setPromptLayout(cloudSettings.promptLayout);
+          setIsCompactMode(cloudSettings.isCompactMode);
+          setCanvasBackground(cloudSettings.canvasBackground);
+          if (cloudSettings.activeKeyId) {
+            activeKeyIdRef.current = cloudSettings.activeKeyId;
+            setActiveKeyId(cloudSettings.activeKeyId);
+          }
+
+          window.setTimeout(() => {
+            isApplyingCloudSettingsRef.current = false;
+          }, 100);
+        },
+        (err) => {
+          if (isCancelled) return;
+          hasLoadedCloudSettingsRef.current = true;
+          addToast(formatCloudError(err), 'error', 4000);
+        }
+      );
+    });
+
+    return () => {
+      isCancelled = true;
+      if (unsubscribePrompts) unsubscribePrompts();
+      if (unsubscribeKeys) unsubscribeKeys();
+      if (unsubscribeSettings) unsubscribeSettings();
+      unsubscribeAuth();
+    };
+  }, [addToast, formatCloudError]);
+
+  // Auto-sync prompt settings & workspace preferences to Firestore (debounced) when signed in
+  useEffect(() => {
+    if (!authUser || !isProfileReadyRef.current || !hasLoadedCloudSettingsRef.current || isApplyingCloudSettingsRef.current) {
+      return;
+    }
+    const uid = authUser.uid;
+    const timer = window.setTimeout(() => {
+      if (!authUserRef.current || authUserRef.current.uid !== uid || isApplyingCloudSettingsRef.current) {
+        return;
+      }
+      saveWorkspaceSettingsToCloud(uid, {
+        options,
+        activeFields: options.activeFields || {},
+        lockedFields: options.lockedFields || {},
+        autoRunMode,
+        isAdvanced,
+        activeKeyId,
+        isDarkMode,
+        viewScale,
+        promptLayout,
+        isCompactMode,
+        canvasBackground,
+      }).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4000);
+      });
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [
+    authUser,
+    options,
+    autoRunMode,
+    isAdvanced,
+    activeKeyId,
+    isDarkMode,
+    viewScale,
+    promptLayout,
+    isCompactMode,
+    canvasBackground,
+    addToast,
+    formatCloudError,
+  ]);
+
+  const handleSignIn = useCallback(async () => {
+    setIsSigningIn(true);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const name = result.user.displayName || result.user.email || 'Account';
+      addToast(`Signed in as ${name}. Syncing prompts, settings & encrypted API keys...`, 'success', 3500);
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      addToast(err?.message || 'Google sign-in failed. Please try again.', 'error', 4500);
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [addToast]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOut(auth);
+      isProfileReadyRef.current = false;
+      hasLoadedCloudSettingsRef.current = false;
+      apiKeysRef.current = [];
+      activeKeyIdRef.current = '';
+      rateLimitedKeysRef.current.clear();
+      setBatches([]);
+      setApiKeys([]);
+      setActiveKeyId('');
+      setPendingLocalBatches([]);
+      setPendingLocalKeys([]);
+      // Wipe sensitive data from browser localStorage so nothing lingers on shared devices
+      safeLocalStorage.removeItem('prompt_session_history');
+      safeLocalStorage.removeItem('user_api_keys');
+      safeLocalStorage.removeItem('active_api_key_id');
+      safeLocalStorage.removeItem('user_gemini_api_key');
+      safeLocalStorage.removeItem('prompt_options');
+      safeLocalStorage.removeItem('prompt_last_uid');
+      addToast('Signed out & cleared local session. Sign back in anytime to restore your data.', 'info', 3500);
+    } catch (err: any) {
+      addToast(err?.message || 'Failed to sign out. Please try again.', 'error', 4000);
+    }
+  }, [addToast]);
+
+  const handleSavePendingLocalToCloud = useCallback(async () => {
+    const user = authUserRef.current;
+    if (!user || (pendingLocalBatches.length === 0 && pendingLocalKeys.length === 0)) return;
+    setIsImportingLocalToCloud(true);
+    try {
+      if (!isProfileReadyRef.current) {
+        await ensureUserProfile(user);
+        isProfileReadyRef.current = true;
+      }
+      const promptCount = pendingLocalBatches.reduce((sum, b) => sum + b.prompts.length, 0);
+      const keyCount = pendingLocalKeys.length;
+      if (pendingLocalBatches.length > 0) {
+        await savePromptBatchesToCloud(user.uid, pendingLocalBatches);
+      }
+      if (pendingLocalKeys.length > 0) {
+        await saveApiKeysToCloud(user.uid, pendingLocalKeys);
+      }
+      setPendingLocalBatches([]);
+      setPendingLocalKeys([]);
+      // Remove plaintext local copies immediately once encrypted & saved to cloud
+      safeLocalStorage.removeItem('prompt_session_history');
+      safeLocalStorage.removeItem('user_api_keys');
+      safeLocalStorage.removeItem('user_gemini_api_key');
+      const parts: string[] = [];
+      if (promptCount > 0) parts.push(`${promptCount} prompt${promptCount > 1 ? 's' : ''}`);
+      if (keyCount > 0) parts.push(`${keyCount} encrypted API key${keyCount > 1 ? 's' : ''}`);
+      addToast(`Securely saved ${parts.join(' & ')} to your account.`, 'success', 4000);
+    } catch (err) {
+      addToast(formatCloudError(err), 'error', 5000);
+    } finally {
+      setIsImportingLocalToCloud(false);
+    }
+  }, [pendingLocalBatches, pendingLocalKeys, addToast, formatCloudError]);
+
+  const handleDismissPendingLocal = useCallback(() => {
+    setPendingLocalBatches([]);
+    setPendingLocalKeys([]);
+    safeLocalStorage.removeItem('prompt_session_history');
+    safeLocalStorage.removeItem('user_api_keys');
+    safeLocalStorage.removeItem('user_gemini_api_key');
+  }, []);
 
   useEffect(() => {
     safeLocalStorage.setItem('theme_preference', isDarkMode ? 'dark' : 'light');
@@ -1599,17 +2043,24 @@ export default function App() {
   }, [isDarkMode]);
 
   useEffect(() => {
-    safeLocalStorage.setItem('user_api_keys', JSON.stringify(apiKeys));
+    // Only persist plaintext keys to localStorage in guest mode; signed-in keys live in encrypted Firestore + RAM only
+    if (authReady && !authUser) {
+      safeLocalStorage.setItem('user_api_keys', JSON.stringify(apiKeys));
+    }
     if (apiKeys.length > 0 && !apiKeys.find(k => k.id === activeKeyId)) {
+      activeKeyIdRef.current = apiKeys[0].id;
       setActiveKeyId(apiKeys[0].id);
     } else if (apiKeys.length === 0) {
+      activeKeyIdRef.current = '';
       setActiveKeyId('');
     }
-  }, [apiKeys, activeKeyId]);
+  }, [apiKeys, activeKeyId, authUser, authReady]);
 
   useEffect(() => {
-    safeLocalStorage.setItem('active_api_key_id', activeKeyId);
-  }, [activeKeyId]);
+    if (authReady && !authUser) {
+      safeLocalStorage.setItem('active_api_key_id', activeKeyId);
+    }
+  }, [activeKeyId, authUser, authReady]);
 
   const handleAddKey = () => {
     const cleanInput = newKeyInput.trim();
@@ -1640,6 +2091,11 @@ export default function App() {
     const nextKeys = [...apiKeysRef.current, newKey];
     apiKeysRef.current = nextKeys;
     setApiKeys(nextKeys);
+    if (authUserRef.current && isProfileReadyRef.current) {
+      saveApiKeysToCloud(authUserRef.current.uid, [newKey]).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4500);
+      });
+    }
     if (detectedProvider !== activeProviderTab) {
       setActiveProviderTab(detectedProvider);
       const modelsForProvider = OPTIONS.model.filter(m => m.provider === detectedProvider);
@@ -1664,6 +2120,11 @@ export default function App() {
     const nextKeys = apiKeysRef.current.filter(k => k.id !== id);
     apiKeysRef.current = nextKeys;
     setApiKeys(nextKeys);
+    if (authUserRef.current && isProfileReadyRef.current) {
+      deleteApiKeysFromCloud(authUserRef.current.uid, [id]).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4500);
+      });
+    }
   };
 
   const handleTestKey = async (id: string, recordOverride?: ApiKeyRecord) => {
@@ -1676,10 +2137,16 @@ export default function App() {
       await testApiKey(keyRecord.key, keyRecord.provider);
       rateLimitedKeysRef.current.delete(id);
       setApiKeys(prev => prev.map(k => k.id === id ? { ...k, status: 'valid', errorMessage: undefined } : k));
+      if (authUserRef.current && isProfileReadyRef.current) {
+        updateApiKeyStatusInCloud(authUserRef.current.uid, id, 'valid').catch(() => {});
+      }
       addToast(`API Key for ${PROVIDERS.find(p => p.id === keyRecord.provider)?.name || keyRecord.provider} verified successfully!`, 'success', 3000);
     } catch (error: any) {
       const errorMsg = error?.message || 'Verification failed';
       setApiKeys(prev => prev.map(k => k.id === id ? { ...k, status: 'invalid', errorMessage: errorMsg } : k));
+      if (authUserRef.current && isProfileReadyRef.current) {
+        updateApiKeyStatusInCloud(authUserRef.current.uid, id, 'invalid').catch(() => {});
+      }
       addToast(`Test Failed: ${errorMsg}`, 'error', 6000);
     }
   };
@@ -1717,15 +2184,23 @@ export default function App() {
         const res = resultsMap.get(k.id);
         return res ? { ...k, status: res.status, errorMessage: res.errorMessage } : k;
       });
+      apiKeysRef.current = updated;
       const currentActive = updated.find(k => k.id === activeKeyId);
       if (!currentActive || currentActive.status === 'invalid') {
         const firstValid = updated.find(k => k.provider === activeProviderTab && k.status === 'valid');
         if (firstValid) {
+          activeKeyIdRef.current = firstValid.id;
           setActiveKeyId(firstValid.id);
         }
       }
       return updated;
     });
+    if (authUserRef.current && isProfileReadyRef.current) {
+      const uid = authUserRef.current.uid;
+      resultsMap.forEach((res, keyId) => {
+        updateApiKeyStatusInCloud(uid, keyId, res.status).catch(() => {});
+      });
+    }
     setTestAllSummary({ valid: validCount, invalid: invalidCount, total: providerKeys.length });
     setIsTestingAll(false);
     
@@ -1735,28 +2210,42 @@ export default function App() {
   const handleImportKeys = async (newKeys: ApiKeyRecord[], autoTest: boolean) => {
     if (newKeys.length === 0) return;
 
-    const existingKeySet = new Set(apiKeys.map(k => k.key.trim()));
+    const existingKeySet = new Set(apiKeysRef.current.map(k => k.key.trim()));
     const seenIncoming = new Set<string>();
-    const actuallyNewKeys = newKeys.filter(k => {
-      const trimmed = k.key.trim();
-      if (!trimmed || existingKeySet.has(trimmed) || seenIncoming.has(trimmed)) return false;
-      seenIncoming.add(trimmed);
-      return true;
-    });
+    const actuallyNewKeys = newKeys
+      .filter(k => {
+        const trimmed = k.key.trim();
+        if (!trimmed || existingKeySet.has(trimmed) || seenIncoming.has(trimmed)) return false;
+        seenIncoming.add(trimmed);
+        return true;
+      })
+      .map(k => ({
+        ...k,
+        id: sanitizeFirestoreId(k.id),
+      }));
 
     if (actuallyNewKeys.length === 0) {
       addToast('All imported keys already exist in your vault.', 'info', 3000);
       return;
     }
 
-    const mergedList = [...apiKeys, ...actuallyNewKeys];
+    const mergedList = [...apiKeysRef.current, ...actuallyNewKeys];
+    apiKeysRef.current = mergedList;
     setApiKeys(mergedList);
-    safeLocalStorage.setItem('user_api_keys', JSON.stringify(mergedList));
+    if (authUserRef.current && isProfileReadyRef.current) {
+      saveApiKeysToCloud(authUserRef.current.uid, actuallyNewKeys).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4500);
+      });
+    } else if (!authUserRef.current) {
+      safeLocalStorage.setItem('user_api_keys', JSON.stringify(mergedList));
+    }
 
     // If no active key exists yet, activate a newly imported key matching the active tab
-    if (!activeKeyId || !mergedList.some(k => k.id === activeKeyId)) {
+    if (!activeKeyIdRef.current || !mergedList.some(k => k.id === activeKeyIdRef.current)) {
       const matchForTab = actuallyNewKeys.find(k => k.provider === activeProviderTab);
-      setActiveKeyId(matchForTab ? matchForTab.id : actuallyNewKeys[0].id);
+      const nextActive = matchForTab ? matchForTab.id : actuallyNewKeys[0].id;
+      activeKeyIdRef.current = nextActive;
+      setActiveKeyId(nextActive);
     }
 
     if (autoTest) {
@@ -1777,10 +2266,20 @@ export default function App() {
             resultsMap.set(k.id, { status: 'invalid', errorMessage: e?.message || 'Verification failed' });
           }
         }));
-        setApiKeys(prev => prev.map(item => {
-          const res = resultsMap.get(item.id);
-          return res ? { ...item, status: res.status, errorMessage: res.errorMessage } : item;
-        }));
+        setApiKeys(prev => {
+          const updated = prev.map(item => {
+            const res = resultsMap.get(item.id);
+            return res ? { ...item, status: res.status, errorMessage: res.errorMessage } : item;
+          });
+          apiKeysRef.current = updated;
+          return updated;
+        });
+        if (authUserRef.current && isProfileReadyRef.current) {
+          const uid = authUserRef.current.uid;
+          resultsMap.forEach((res, keyId) => {
+            updateApiKeyStatusInCloud(uid, keyId, res.status).catch(() => {});
+          });
+        }
         if (actuallyNewKeys.length > 1) {
           addToast(`Auto-test complete: ${validCount} valid, ${invalidCount} invalid.`, validCount > 0 ? 'success' : 'warning', 4000);
         }
@@ -1790,21 +2289,38 @@ export default function App() {
 
   const handleCleanKeys = (scope: 'all' | 'gemini' | 'groq' | 'mistral' | 'openrouter') => {
     if (scope === 'all') {
+      const removedIds = apiKeysRef.current.map(k => k.id);
+      apiKeysRef.current = [];
+      activeKeyIdRef.current = '';
       setApiKeys([]);
       setActiveKeyId('');
       safeLocalStorage.removeItem('user_api_keys');
       safeLocalStorage.removeItem('active_api_key_id');
       safeLocalStorage.removeItem('user_gemini_api_key');
-      safeLocalStorage.setItem('user_api_keys', '[]');
+      if (authUserRef.current && isProfileReadyRef.current && removedIds.length > 0) {
+        deleteApiKeysFromCloud(authUserRef.current.uid, removedIds).catch((err) => {
+          addToast(formatCloudError(err), 'error', 4500);
+        });
+      }
     } else {
-      setApiKeys(prev => {
-        const remaining = prev.filter(k => k.provider !== scope);
-        if (!remaining.some(k => k.id === activeKeyId)) {
-          setActiveKeyId(remaining.length > 0 ? remaining[0].id : '');
+      const removedIds = apiKeysRef.current.filter(k => k.provider === scope).map(k => k.id);
+      const remaining = apiKeysRef.current.filter(k => k.provider !== scope);
+      apiKeysRef.current = remaining;
+      setApiKeys(remaining);
+      if (!remaining.some(k => k.id === activeKeyIdRef.current)) {
+        const nextActive = remaining.length > 0 ? remaining[0].id : '';
+        activeKeyIdRef.current = nextActive;
+        setActiveKeyId(nextActive);
+      }
+      if (authUserRef.current && isProfileReadyRef.current) {
+        if (removedIds.length > 0) {
+          deleteApiKeysFromCloud(authUserRef.current.uid, removedIds).catch((err) => {
+            addToast(formatCloudError(err), 'error', 4500);
+          });
         }
+      } else if (!authUserRef.current) {
         safeLocalStorage.setItem('user_api_keys', JSON.stringify(remaining));
-        return remaining;
-      });
+      }
     }
   };
 
@@ -2009,12 +2525,33 @@ export default function App() {
     const maxRetriesPerKey = 2;
     let lastError: any = null;
 
-    const getMaskedKeyLabel = (rec: { id: string; key: string }) =>
-      rec.id === 'system'
-        ? 'SERVER DEFAULT KEY'
-        : rec.key
-          ? `${rec.key.substring(0, 6)}...${rec.key.substring(rec.key.length - 4)}`
-          : 'CUSTOM KEY';
+    const getMaskedKeyLabel = (rec: { id: string; key: string }) => {
+      if (rec.id === 'system') return 'CLOUD DEFAULT KEY';
+      const trimmed = (rec.key || '').trim();
+      if (!trimmed) return 'CUSTOM KEY';
+      if (trimmed.length <= 10) {
+        return `${trimmed.slice(0, 2)}••••${trimmed.slice(-2)}`;
+      }
+      return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+    };
+
+    const getShortModelName = (modelId: string) => {
+      const match = OPTIONS.model.find(m => m.value === modelId);
+      return match ? match.label : modelId;
+    };
+
+    let monitorEventSeq = 0;
+    const appendMonitorEvent = (
+      prevEvents: Array<{ id: number; text: string; tone: 'active' | 'switch' | 'retry' | 'warn' }>,
+      text: string,
+      tone: 'active' | 'switch' | 'retry' | 'warn'
+    ) => {
+      if (prevEvents.length > 0 && prevEvents[prevEvents.length - 1].text === text) {
+        return prevEvents;
+      }
+      monitorEventSeq += 1;
+      return [...prevEvents.slice(-3), { id: Date.now() + monitorEventSeq, text, tone }];
+    };
 
     const getInitialModelForKey = (rec: { id: string; key: string; provider: 'gemini'|'groq'|'mistral'|'openrouter' }, fallbackModel?: string) => {
       if (stage === 'analyzing') {
@@ -2034,6 +2571,7 @@ export default function App() {
         : undefined;
     const initialRequestedModel = firstKey ? getInitialModelForKey(firstKey, firstFallbackModel) : effectiveModel;
     const initialRequestedProvider = firstKey?.provider || requiredProvider;
+    const firstMaskedKey = firstKey ? getMaskedKeyLabel(firstKey) : 'CUSTOM KEY';
 
     setApiTrackerState({
       visible: true,
@@ -2041,26 +2579,42 @@ export default function App() {
       totalKeys: keysToTry.length,
       currentKeyIndex: 1,
       currentKeyId: firstKey?.id || null,
-      currentKeyLabel: firstKey ? getMaskedKeyLabel(firstKey) : null,
+      currentKeyLabel: firstMaskedKey,
       currentProvider: firstKey?.provider?.toUpperCase() || null,
       currentModel: initialRequestedModel,
       attempt: 1,
       maxAttempts: firstKey?.id === 'system' ? 1 : maxRetriesPerKey,
       failedKeys: [],
-      statusMessage: stage === 'analyzing' ? 'ANALYZING REFERENCE...' : 'ESTABLISHING CONNECTION...'
+      statusMessage: stage === 'analyzing' ? 'ANALYZING REFERENCE...' : 'ESTABLISHING CONNECTION...',
+      startedAt: Date.now(),
+      events: [
+        {
+          id: Date.now(),
+          text: `#1 ${initialRequestedProvider.toUpperCase()} • ${getShortModelName(initialRequestedModel)} (${firstMaskedKey})`,
+          tone: 'active'
+        }
+      ]
     });
 
     let lastUsedProvider: string = initialRequestedProvider;
     let lastUsedModel: string = initialRequestedModel;
 
     const handleAttemptUpdate = (info: { provider: 'gemini'|'groq'|'mistral'|'openrouter'; model: string; statusMessage?: string }) => {
+      const modelChanged = info.model !== lastUsedModel || info.provider !== lastUsedProvider;
       lastUsedProvider = info.provider;
       lastUsedModel = info.model;
       setApiTrackerState(prev => ({
         ...prev,
         currentProvider: info.provider.toUpperCase(),
         currentModel: info.model,
-        statusMessage: info.statusMessage || prev.statusMessage
+        statusMessage: info.statusMessage || prev.statusMessage,
+        events: modelChanged
+          ? appendMonitorEvent(
+              prev.events,
+              `MODEL SWITCH → ${info.provider.toUpperCase()} • ${getShortModelName(info.model)}`,
+              'switch'
+            )
+          : prev.events
       }));
     };
 
@@ -2098,10 +2652,24 @@ export default function App() {
               attempt > 1
                 ? `RETRYING ${keyRecord.provider.toUpperCase()} (${attempt}/${retriesForThisKey})...`
                 : keyIdx > 0
-                  ? `SWITCHED TO ${keyRecord.provider.toUpperCase()} (${keyIdx + 1}/${keysToTry.length})...`
+                  ? `SWITCHED TO ${keyRecord.provider.toUpperCase()} (#${keyIdx + 1}/${keysToTry.length})...`
                   : stage === 'analyzing'
                     ? `ANALYZING VIA ${keyRecord.provider.toUpperCase()}...`
-                    : `GENERATING VIA ${keyRecord.provider.toUpperCase()}...`
+                    : `GENERATING VIA ${keyRecord.provider.toUpperCase()}...`,
+            events:
+              attempt > 1
+                ? appendMonitorEvent(
+                    prev.events,
+                    `RETRY #${keyIdx + 1} (${attempt}/${retriesForThisKey}) • ${maskedKey}`,
+                    'retry'
+                  )
+                : keyIdx > 0
+                  ? appendMonitorEvent(
+                      prev.events,
+                      `ACTIVE #${keyIdx + 1} ${keyRecord.provider.toUpperCase()} • ${getShortModelName(expectedModelForKey)} (${maskedKey})`,
+                      'active'
+                    )
+                  : prev.events
           }));
           const result = await operation(keyRecord, fallbackModel, handleAttemptUpdate);
           rateLimitedKeysRef.current.delete(keyRecord.id);
@@ -2115,6 +2683,9 @@ export default function App() {
             );
             apiKeysRef.current = nextKeys;
             setApiKeys(nextKeys);
+            if (authUserRef.current && isProfileReadyRef.current) {
+              updateApiKeyStatusInCloud(authUserRef.current.uid, keyRecord.id, 'valid').catch(() => {});
+            }
           }
 
           // Notify user clearly if key rotation or model fallback occurred
@@ -2169,7 +2740,20 @@ export default function App() {
           const isLastKey = keyIdx === keysToTry.length - 1;
           
           if (isLastAttempt) {
-             setApiTrackerState(prev => ({ ...prev, failedKeys: [...prev.failedKeys, keyRecord.id] }));
+             const failReason = isRateLimitError
+               ? 'QUOTA/429'
+               : isPermanentAuthError
+                 ? 'INVALID KEY'
+                 : 'FAILED';
+             setApiTrackerState(prev => ({
+               ...prev,
+               failedKeys: prev.failedKeys.includes(keyRecord.id) ? prev.failedKeys : [...prev.failedKeys, keyRecord.id],
+               events: appendMonitorEvent(
+                 prev.events,
+                 `#${keyIdx + 1} ${maskedKey} (${failReason})`,
+                 'warn'
+               )
+             }));
              if (isRateLimitError) {
                // Cooldown rate-limited key for 60s so immediate next step/click skips it cleanly
                rateLimitedKeysRef.current.set(keyRecord.id, Date.now() + 60_000);
@@ -2182,6 +2766,9 @@ export default function App() {
                );
                apiKeysRef.current = nextKeys;
                setApiKeys(nextKeys);
+               if (authUserRef.current && isProfileReadyRef.current) {
+                 updateApiKeyStatusInCloud(authUserRef.current.uid, keyRecord.id, 'invalid').catch(() => {});
+               }
              }
           }
 
@@ -2193,7 +2780,7 @@ export default function App() {
             const nextRec = keysToTry[keyIdx + 1];
             setApiTrackerState(prev => ({
               ...prev,
-              statusMessage: `ROTATING TO ${nextRec.provider.toUpperCase()} (${keyIdx + 2}/${keysToTry.length})...`
+              statusMessage: `ROTATING TO ${nextRec.provider.toUpperCase()} (#${keyIdx + 2}/${keysToTry.length})...`
             }));
             break;
           }
@@ -2638,6 +3225,21 @@ export default function App() {
       setBatches(prev => [newBatch, ...prev]);
       setDisplayedPresets(getRandomPresets(4));
 
+      if (authUserRef.current) {
+        const currentUid = authUserRef.current.uid;
+        (async () => {
+          try {
+            if (!isProfileReadyRef.current && authUserRef.current) {
+              await ensureUserProfile(authUserRef.current);
+              isProfileReadyRef.current = true;
+            }
+            await savePromptBatchesToCloud(currentUid, [newBatch]);
+          } catch (cloudErr) {
+            addToast(formatCloudError(cloudErr), 'error', 5000);
+          }
+        })();
+      }
+
       if (shouldTrackSrStatus && (effectiveRefFile || effectiveRefText)) {
         setLastUsedReference({
           mode: effectiveRefFile ? 'both' : effectiveRefMode,
@@ -2665,7 +3267,7 @@ export default function App() {
         loadingIntervalRef.current = null;
       }
     }
-  }, [options, batches, apiKeys, activeKeyId, autoFillMode, referenceImage]);
+  }, [options, batches, apiKeys, activeKeyId, autoFillMode, referenceImage, addToast, formatCloudError]);
 
   const copyIndividual = (batchId: string, promptId: string, text: string) => {
     navigator.clipboard.writeText(text);
@@ -2675,6 +3277,11 @@ export default function App() {
       }
       return b;
     }));
+    if (authUserRef.current && isProfileReadyRef.current) {
+      markPromptCopiedInCloud(authUserRef.current.uid, promptId).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4000);
+      });
+    }
     addToast('Prompt copied to clipboard!', 'success', 2000);
   };
 
@@ -2685,15 +3292,26 @@ export default function App() {
       }
       return b;
     }).filter(b => b.prompts.length > 0));
+    if (authUserRef.current && isProfileReadyRef.current) {
+      deletePromptsFromCloud(authUserRef.current.uid, [promptId]).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4000);
+      });
+    }
     addToast('Prompt removed from workspace.', 'info', 2000);
   };
 
   const copyAllWorkspacePrompts = () => {
     if (batches.length === 0) return;
     const allPrompts = batches.flatMap(batch => batch.prompts.map(p => p.text)).join('\n\n');
+    const uncopiedIds = batches.flatMap(batch => batch.prompts.filter(p => !p.copied).map(p => p.id));
     navigator.clipboard.writeText(allPrompts);
     setIsAllCopied(true);
     setBatches(prev => prev.map(batch => ({...batch, prompts: batch.prompts.map(p => ({ ...p, copied: true }))})));
+    if (authUserRef.current && isProfileReadyRef.current && uncopiedIds.length > 0) {
+      markAllPromptsCopiedInCloud(authUserRef.current.uid, uncopiedIds).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4000);
+      });
+    }
     setTimeout(() => setIsAllCopied(false), 2000);
     setIsExportMenuOpen(false);
   };
@@ -2718,12 +3336,52 @@ export default function App() {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const content = event.target?.result as string;
         const parsed = JSON.parse(content);
         if (Array.isArray(parsed) && parsed.every(b => b.id && Array.isArray(b.prompts))) {
-          setBatches(parsed);
+          const sanitized: PromptBatch[] = parsed
+            .map((b: any) => ({
+              id: sanitizeFirestoreId(b.id),
+              timestamp: typeof b.timestamp === 'number' && Number.isFinite(b.timestamp) ? b.timestamp : Date.now(),
+              prompts: b.prompts
+                .filter((p: any) => p && typeof p.text === 'string' && p.text.trim().length > 0)
+                .map((p: any) => ({
+                  id: sanitizeFirestoreId(p.id),
+                  text: p.text.trim(),
+                  copied: Boolean(p.copied),
+                  isMasterClone: Boolean(p.isMasterClone),
+                })),
+            }))
+            .filter((b: PromptBatch) => b.prompts.length > 0);
+
+          if (authUserRef.current) {
+            try {
+              if (!isProfileReadyRef.current) {
+                await ensureUserProfile(authUserRef.current);
+                isProfileReadyRef.current = true;
+              }
+              const existingIds = new Set(batchesRef.current.flatMap(b => b.prompts.map(p => p.id)));
+              const newOnlyBatches = sanitized
+                .map(b => ({
+                  ...b,
+                  prompts: b.prompts.filter(p => !existingIds.has(p.id)),
+                }))
+                .filter(b => b.prompts.length > 0);
+              const newCount = newOnlyBatches.reduce((s, b) => s + b.prompts.length, 0);
+              if (newCount === 0) {
+                addToast('All prompts in this backup are already saved in your account.', 'info', 3500);
+              } else {
+                await savePromptBatchesToCloud(authUserRef.current.uid, newOnlyBatches);
+                addToast(`Imported and synced ${newCount} new prompt${newCount > 1 ? 's' : ''} to your account.`, 'success', 3500);
+              }
+            } catch (cloudErr) {
+              addToast(formatCloudError(cloudErr), 'error', 5000);
+            }
+          } else {
+            setBatches(sanitized);
+          }
           setErrorMessage(null);
         } else {
           setErrorMessage('Invalid backup file format.');
@@ -2755,10 +3413,16 @@ export default function App() {
       return;
     }
     const count = stats.copied;
+    const copiedIds = batchesRef.current.flatMap(b => b.prompts.filter(p => p.copied).map(p => p.id));
     setBatches(prev => prev.map(batch => ({
       ...batch,
       prompts: batch.prompts.filter(p => !p.copied)
     })).filter(batch => batch.prompts.length > 0));
+    if (authUserRef.current && isProfileReadyRef.current && copiedIds.length > 0) {
+      deletePromptsFromCloud(authUserRef.current.uid, copiedIds).catch((err) => {
+        addToast(formatCloudError(err), 'error', 4000);
+      });
+    }
     addToast(`Removed ${count} copied prompt${count > 1 ? 's' : ''}.`, 'success', 2500);
   };
 
@@ -2774,7 +3438,13 @@ export default function App() {
 
   const activeModelObj = OPTIONS.model.find(m => m.value === options.model);
   const activeProvider = activeModelObj ? activeModelObj.provider : 'gemini';
-  const activeModelLabel = activeModelObj ? activeModelObj.label : options.model;
+
+  const apiPoolStats = useMemo(() => {
+    const total = apiKeys.length;
+    const healthy = apiKeys.filter(k => k.status !== 'invalid').length;
+    const providers = Array.from(new Set(apiKeys.map(k => (k.provider || 'gemini').toUpperCase())));
+    return { total, healthy, engineCount: providers.length, providers };
+  }, [apiKeys]);
 
   return (
     <div className={`flex h-screen overflow-hidden font-sans transition-colors duration-500 relative ${isDarkMode ? 'dark bg-[#080d1a] text-slate-100' : 'bg-[#f4f7fb] text-slate-900'}`}>
@@ -2794,11 +3464,25 @@ export default function App() {
           <div className="flex flex-col min-w-0">
             <h1 className="text-[12px] sm:text-[13px] md:text-[14px] font-black uppercase tracking-tighter leading-none truncate">PROMPT MASTER</h1>
             <div className="flex items-center gap-1.5 sm:gap-2 mt-1">
-              <span className="text-[8px] sm:text-[9px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest shrink-0">SYS V1.5</span>
+              <span className="text-[8px] sm:text-[9px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest shrink-0">STOCK ARCHITECT</span>
               <span className="w-px h-2 bg-slate-300 dark:bg-slate-700 shrink-0"></span>
-              <span className="text-[8px] sm:text-[9px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest max-w-[80px] xs:max-w-[120px] sm:max-w-[180px] md:max-w-[220px] truncate" title={activeModelLabel}>
-                {activeModelLabel}
-              </span>
+              <button
+                type="button"
+                onClick={() => setIsModalOpen(true)}
+                className="flex items-center gap-1.5 text-[8px] sm:text-[9px] font-bold text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 uppercase tracking-widest max-w-[140px] sm:max-w-[220px] truncate transition-colors cursor-pointer"
+                title={
+                  apiPoolStats.total > 0
+                    ? `Smart Multi-API Pool (${apiPoolStats.providers.join(', ')}) — Click to manage API keys & engines`
+                    : 'Smart Cloud Engine — Click to configure API keys & models'
+                }
+              >
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${apiPoolStats.total > 0 ? 'bg-emerald-500' : 'bg-blue-500'}`} />
+                <span className="truncate">
+                  {apiPoolStats.total > 0
+                    ? `${apiPoolStats.healthy} API${apiPoolStats.healthy !== 1 ? 's' : ''} • ${apiPoolStats.engineCount} ENGINE${apiPoolStats.engineCount !== 1 ? 'S' : ''}`
+                    : 'SMART AUTO-POOL'}
+                </span>
+              </button>
             </div>
           </div>
           <button 
@@ -2921,6 +3605,19 @@ export default function App() {
             <Settings size={13} className="text-blue-500 shrink-0" />
             <span className="hidden xs:inline sm:inline">Config</span>
           </button>
+
+          {/* Compact Logged-In Account Icon (Login lives inside Config) */}
+          <AuthAccountMenu
+            user={authUser}
+            authReady={authReady}
+            isSyncing={isCloudSyncing}
+            savedPromptCount={stats.total}
+            onOpenAccountSettings={() => {
+              setConfigActiveTab('account');
+              setIsModalOpen(true);
+            }}
+            onSignOut={handleSignOut}
+          />
         </div>
       </header>
 
@@ -3645,86 +4342,145 @@ export default function App() {
           const liveModelValue = apiTrackerState.currentModel || options.model;
           const liveModelMatch = OPTIONS.model.find(m => m.value === liveModelValue);
           const liveModelDisplay = liveModelMatch ? liveModelMatch.label : liveModelValue;
+          const liveEngine = (apiTrackerState.currentProvider || activeProvider).toUpperCase();
           const isAnalyzeStage = !isGenerating && (apiTrackerState.stage === 'analyzing' || isAnalyzing);
+          const elapsedSec = (trackerElapsedMs / 1000).toFixed(1);
+          const remainingKeys = Math.max(0, apiTrackerState.totalKeys - apiTrackerState.currentKeyIndex);
+          const engineBadgeColor =
+            liveEngine === 'GROQ'
+              ? 'text-orange-500 dark:text-orange-400 bg-orange-500/10 border-orange-500/25'
+              : liveEngine === 'MISTRAL'
+                ? 'text-violet-600 dark:text-violet-400 bg-violet-500/10 border-violet-500/25'
+                : liveEngine === 'OPENROUTER'
+                  ? 'text-cyan-600 dark:text-cyan-400 bg-cyan-500/10 border-cyan-500/25'
+                  : 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25';
+
           return (
           <div className={`fixed inset-0 ${isSidebarOpen ? 'lg:left-[340px] xl:left-[370px]' : 'left-0'} z-[9999] flex items-center justify-center p-4 sm:p-6 bg-black/45 dark:bg-black/65 pointer-events-none transition-all duration-300 animate-in fade-in`}>
-            <div className="relative w-full max-w-sm pointer-events-auto">
+            <div className="relative w-full max-w-[410px] pointer-events-auto">
               {/* Localized frosted blur directly underneath the loading card */}
               <div 
                 aria-hidden="true" 
                 className="absolute -inset-2.5 sm:-inset-3.5 rounded-[34px] backdrop-blur-2xl bg-white/15 dark:bg-black/40 shadow-2xl pointer-events-none transition-all duration-300" 
               />
 
-              {/* Loading / Diagnostic Card */}
-              <div className="relative bg-gradient-to-b from-white/96 via-white/92 to-white/90 dark:from-[#0d162a]/97 dark:via-[#090f1d]/95 dark:to-[#060a14]/97 backdrop-blur-3xl backdrop-saturate-[180%] border border-white/90 dark:border-white/20 shadow-[0_32px_80px_rgba(0,0,0,0.35),0_8px_24px_rgba(0,0,0,0.15),inset_0_1px_2px_rgba(255,255,255,1)] dark:shadow-[0_40px_90px_rgba(0,0,0,0.85),0_8px_24px_rgba(0,0,0,0.5),inset_0_1px_1.5px_rgba(255,255,255,0.22)] rounded-[28px] p-6 w-full overflow-hidden transition-all duration-300 diagnostic-card-reveal">
+              {/* Live Engine & API Monitor Card */}
+              <div className="relative bg-gradient-to-b from-white/96 via-white/92 to-white/90 dark:from-[#0d162a]/97 dark:via-[#090f1d]/95 dark:to-[#060a14]/97 backdrop-blur-3xl backdrop-saturate-[180%] border border-white/90 dark:border-white/20 shadow-[0_32px_80px_rgba(0,0,0,0.35),0_8px_24px_rgba(0,0,0,0.15),inset_0_1px_2px_rgba(255,255,255,1)] dark:shadow-[0_40px_90px_rgba(0,0,0,0.85),0_8px_24px_rgba(0,0,0,0.5),inset_0_1px_1.5px_rgba(255,255,255,0.22)] rounded-[28px] p-5 sm:p-6 w-full overflow-hidden transition-all duration-300 diagnostic-card-reveal">
                 {/* Apple Specular Top Rim Highlight */}
                 <div className="absolute top-0 left-0 right-0 h-[2px] bg-gradient-to-r from-transparent via-white/95 dark:via-white/35 to-transparent pointer-events-none z-30" />
 
-                {/* Glowing Horizontal Cybernetic Scanner Beam Sweeping Across the Card */}
+                {/* Glowing Horizontal Scanner Beam */}
                 <div className="absolute left-0 right-0 h-[2px] pointer-events-none quantum-scanner-beam z-20">
-                  {/* High-intensity laser core */}
                   <div className="h-full w-full bg-gradient-to-r from-transparent via-cyan-400 dark:via-cyan-300 to-transparent shadow-[0_0_12px_rgba(56,189,248,0.95),0_0_24px_rgba(99,102,241,0.65)]" />
-                  {/* Soft diffused laser flare aura */}
                   <div className="absolute -top-3.5 left-0 right-0 h-7 bg-gradient-to-b from-cyan-500/10 via-blue-500/15 to-transparent blur-[5px] pointer-events-none" />
                 </div>
 
+                {/* Monitor Header */}
                 <div className="flex items-center gap-3.5 mb-4 relative z-10">
-                  {/* Multi-Ring Quantum Orbital Core with Pulsing Neural Center */}
-                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-b from-blue-500/15 via-indigo-500/10 to-cyan-500/15 dark:from-blue-400/20 dark:via-indigo-400/15 dark:to-cyan-400/20 border border-blue-500/30 dark:border-cyan-400/30 shadow-[inset_0_1px_2px_rgba(255,255,255,0.7),0_4px_20px_rgba(56,189,248,0.25)] flex items-center justify-center shrink-0 relative overflow-visible">
-                    <QuantumOrbitalCore size={40} />
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-b from-blue-500/15 via-indigo-500/10 to-cyan-500/15 dark:from-blue-400/20 dark:via-indigo-400/15 dark:to-cyan-400/20 border border-blue-500/30 dark:border-cyan-400/30 shadow-[inset_0_1px_2px_rgba(255,255,255,0.7),0_4px_20px_rgba(56,189,248,0.25)] flex items-center justify-center shrink-0 relative overflow-visible">
+                    <QuantumOrbitalCore size={36} />
                   </div>
                   <div className="flex-1 min-w-0">
-                    <h3 className="text-[13px] font-bold tracking-tight text-slate-900 dark:text-white uppercase truncate">
-                      {isAnalyzeStage ? 'Analyzing Reference' : LOADING_STEPS[loadingStepIdx]}
-                    </h3>
-                    <div className="flex items-center gap-1.5 mt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
-                      <p className="text-[10px] font-mono font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                        {isAnalyzeStage ? 'VISION & CONTEXT • LIVE' : 'PROMPT ENGINE • ACTIVE'}
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-[12.5px] font-bold tracking-tight text-slate-900 dark:text-white uppercase truncate">
+                        {isAnalyzeStage ? 'Analyzing Reference' : LOADING_STEPS[loadingStepIdx]}
+                      </h3>
+                      <span className="shrink-0 font-mono text-[10px] font-bold px-2 py-0.5 rounded-lg bg-slate-200/80 dark:bg-white/[0.08] text-slate-700 dark:text-slate-200 border border-slate-300/60 dark:border-white/[0.1] tabular-nums">
+                        {elapsedSec}s
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                      </span>
+                      <p className="text-[9.5px] font-mono font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider truncate">
+                        {isAnalyzeStage ? 'LIVE MONITOR • VISION & CONTEXT' : 'LIVE MONITOR • AUTO-ROTATE ENGINE'}
                       </p>
                     </div>
                   </div>
                 </div>
 
-                {/* Recessed Frosted Data Tray (macOS Control Center style) */}
+                {/* Recessed Frosted Live Telemetry Tray */}
                 <div className="bg-slate-100/95 dark:bg-black/60 border border-slate-200/90 dark:border-white/10 shadow-[inset_0_1px_2px_rgba(0,0,0,0.05)] dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] rounded-2xl p-3.5 space-y-2.5 font-mono text-[11px] relative z-10">
-                  <div className="flex justify-between items-center text-slate-600 dark:text-slate-300">
-                    <span className="opacity-80 text-[10px] uppercase tracking-wider font-semibold">ENGINE:</span>
-                    <span className="uppercase text-emerald-600 dark:text-emerald-400 font-bold">{apiTrackerState.currentProvider || activeProvider.toUpperCase()}</span>
+                  {/* Live Engine */}
+                  <div className="flex justify-between items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="opacity-75 text-[10px] uppercase tracking-wider font-semibold shrink-0">ENGINE</span>
+                    <span className={`px-2 py-0.5 rounded-md border text-[10px] uppercase font-bold tracking-wider ${engineBadgeColor}`}>
+                      {liveEngine}
+                    </span>
                   </div>
-                  <div className="flex justify-between items-center text-slate-600 dark:text-slate-300 pt-1.5 border-t border-slate-200/80 dark:border-white/[0.08]">
-                    <span className="opacity-80 text-[10px] uppercase tracking-wider font-semibold">AI MODEL:</span>
-                    <span className="uppercase text-blue-600 dark:text-blue-400 font-bold truncate max-w-[185px] text-right" title={liveModelDisplay}>{liveModelDisplay}</span>
+
+                  {/* Live Model */}
+                  <div className="flex justify-between items-center gap-2 text-slate-600 dark:text-slate-300 pt-2 border-t border-slate-200/80 dark:border-white/[0.08]">
+                    <span className="opacity-75 text-[10px] uppercase tracking-wider font-semibold shrink-0">LIVE MODEL</span>
+                    <span className="uppercase text-blue-600 dark:text-blue-400 font-bold truncate max-w-[230px] text-right" title={liveModelDisplay}>
+                      {liveModelDisplay}
+                    </span>
                   </div>
+
+                  {/* Masked Active API Key (Never reveals full key) */}
                   {apiTrackerState.currentKeyLabel && (
-                    <div className="flex justify-between items-center text-slate-600 dark:text-slate-300 pt-1.5 border-t border-slate-200/80 dark:border-white/[0.08]">
-                      <span className="opacity-80 text-[10px] uppercase tracking-wider font-semibold">API KEY:</span>
-                      <span className="text-slate-800 dark:text-slate-200 font-bold truncate max-w-[185px] text-right" title={apiTrackerState.currentKeyLabel}>
-                        {apiTrackerState.currentKeyLabel}{apiTrackerState.totalKeys > 1 ? ` (${apiTrackerState.currentKeyIndex}/${apiTrackerState.totalKeys})` : ''}
+                    <div className="flex justify-between items-center gap-2 text-slate-600 dark:text-slate-300 pt-2 border-t border-slate-200/80 dark:border-white/[0.08]">
+                      <span className="opacity-75 text-[10px] uppercase tracking-wider font-semibold flex items-center gap-1 shrink-0">
+                        <ShieldCheck size={11} className="text-emerald-500" />
+                        <span>ACTIVE API</span>
+                      </span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-slate-800 dark:text-slate-100 font-bold tracking-wide truncate">
+                          {apiTrackerState.currentKeyLabel}
+                        </span>
+                        {apiTrackerState.totalKeys > 1 && (
+                          <span className="shrink-0 text-[9.5px] font-bold px-1.5 py-0.5 rounded-md bg-blue-500/12 text-blue-600 dark:text-blue-300 border border-blue-500/25 tabular-nums">
+                            #{apiTrackerState.currentKeyIndex}/{apiTrackerState.totalKeys}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Multi-API Pool Live Counters */}
+                  {apiTrackerState.totalKeys > 1 && (
+                    <div className="pt-2 border-t border-slate-200/80 dark:border-white/[0.08] flex items-center justify-between gap-2 text-[9.5px] font-bold uppercase tracking-wider">
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        STANDBY: {remainingKeys}
+                      </span>
+                      <span className={apiTrackerState.failedKeys.length > 0 ? 'text-amber-500' : 'text-slate-400 dark:text-slate-500'}>
+                        SWITCHED: {apiTrackerState.failedKeys.length}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        POOL: {apiTrackerState.totalKeys} KEYS
                       </span>
                     </div>
                   )}
-                  {apiTrackerState.failedKeys.length > 0 && (
-                    <div className="flex justify-between items-center text-amber-500 pt-1.5 border-t border-slate-200/80 dark:border-white/[0.08]">
-                      <span className="opacity-80 text-[10px] uppercase tracking-wider font-semibold">ROTATED / FAILED:</span>
-                      <span className="font-bold">{apiTrackerState.failedKeys.length}/{apiTrackerState.totalKeys}</span>
-                    </div>
-                  )}
-                  {apiTrackerState.attempt > 1 && (
-                    <div className="flex justify-between items-center text-blue-500 pt-1.5 border-t border-slate-200/80 dark:border-white/[0.08]">
-                      <span className="opacity-80 text-[10px] uppercase tracking-wider font-semibold">RETRY CYCLE:</span>
-                      <span className="font-bold">{apiTrackerState.attempt}/{apiTrackerState.maxAttempts}</span>
-                    </div>
-                  )}
                 </div>
-                
-                {/* Frosted Status Bar */}
-                <div className="mt-3.5 px-3 py-2.5 rounded-xl bg-slate-100/95 dark:bg-black/55 border border-slate-200/90 dark:border-white/10 text-[10px] font-mono text-slate-800 dark:text-slate-200 flex items-center gap-2 leading-none relative z-10">
-                  <span className="text-blue-500 font-bold shrink-0">&gt;</span> 
-                  <div className="flex-1 truncate font-semibold">
-                    <span className="uppercase"><TerminalText text={apiTrackerState.statusMessage || (isAnalyzeStage ? 'ANALYZING REFERENCE...' : 'ESTABLISHING SECURE CONNECTION...')} /></span>
+
+                {/* Live Activity & Switch Feed */}
+                <div className="mt-3 px-3 py-2.5 rounded-xl bg-slate-100/95 dark:bg-black/55 border border-slate-200/90 dark:border-white/10 font-mono relative z-10 space-y-1.5">
+                  {apiTrackerState.events.slice(-2).map((ev, idx, arr) => {
+                    const isLatest = idx === arr.length - 1;
+                    const dotColor =
+                      ev.tone === 'warn'
+                        ? 'bg-amber-500'
+                        : ev.tone === 'switch'
+                          ? 'bg-cyan-400'
+                          : ev.tone === 'retry'
+                            ? 'bg-blue-400'
+                            : 'bg-emerald-500';
+                    return (
+                      <div key={ev.id} className={`flex items-center gap-2 text-[9.5px] leading-tight ${isLatest ? 'text-slate-800 dark:text-slate-100 font-semibold' : 'text-slate-500 dark:text-slate-500'}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor} ${isLatest ? 'animate-pulse' : 'opacity-60'}`} />
+                        <span className="truncate uppercase">{ev.text}</span>
+                      </div>
+                    );
+                  })}
+                  <div className="pt-1 border-t border-slate-200/70 dark:border-white/[0.06] text-[10px] text-slate-800 dark:text-slate-200 flex items-center gap-2 leading-none">
+                    <span className="text-blue-500 font-bold shrink-0">&gt;</span> 
+                    <div className="flex-1 truncate font-semibold">
+                      <span className="uppercase"><TerminalText text={apiTrackerState.statusMessage || (isAnalyzeStage ? 'ANALYZING REFERENCE...' : 'ESTABLISHING SECURE CONNECTION...')} /></span>
+                    </div>
+                    <span className="inline-block w-1.5 h-3 bg-blue-500 animate-pulse shrink-0 rounded-xs"></span>
                   </div>
-                  <span className="inline-block w-1.5 h-3 bg-blue-500 animate-pulse shrink-0 rounded-xs"></span>
                 </div>
               </div>
             </div>
@@ -3733,7 +4489,52 @@ export default function App() {
         })()}
 
         <div className={`mx-auto px-3.5 sm:px-6 md:px-8 py-6 sm:py-10 md:py-14 min-h-full flex flex-col transition-all duration-300 ${containerMaxWidth}`}>
-          {batches.length > 0 ? (
+          {authUser && (pendingLocalBatches.length > 0 || pendingLocalKeys.length > 0) && (
+            <div className="mb-5 p-3.5 sm:p-4 rounded-2xl bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/30 backdrop-blur-xl flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck size={16} className="text-blue-500 shrink-0" />
+                <p className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100">
+                  Found{' '}
+                  {[
+                    pendingLocalBatches.length > 0
+                      ? `${pendingLocalBatches.reduce((sum, b) => sum + b.prompts.length, 0)} local prompt(s)`
+                      : '',
+                    pendingLocalKeys.length > 0
+                      ? `${pendingLocalKeys.length} local API key(s)`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' & ')}{' '}
+                  from before sign-in. Encrypt &amp; save to your cloud account?
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleSavePendingLocalToCloud}
+                  disabled={isImportingLocalToCloud}
+                  className="px-3.5 py-1.5 rounded-xl text-[11px] font-bold uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {isImportingLocalToCloud ? 'Encrypting...' : 'Encrypt & Save'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDismissPendingLocal}
+                  disabled={isImportingLocalToCloud}
+                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white bg-black/[0.04] dark:bg-white/[0.06] transition-colors cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
+          {authUser && isCloudSyncing && batches.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center py-20 gap-3 text-slate-400">
+              <Loader2 size={28} className="animate-spin text-blue-500" />
+              <p className="text-xs font-bold uppercase tracking-widest">Loading your saved prompts...</p>
+            </div>
+          ) : batches.length > 0 ? (
             <div className="flex flex-col gap-5 sm:gap-6 flex-1">
               
               {/* Responsive View Controls Toolbar */}
@@ -4010,8 +4811,36 @@ export default function App() {
                   Cancel
                 </button>
                 <button 
-                  onClick={() => {
+                  onClick={async () => {
                     setIsResetConfirmOpen(false);
+                    const freshDefaults = getFreshDefaultOptions();
+                    if (authUserRef.current && isProfileReadyRef.current) {
+                      const allIds = batchesRef.current.flatMap(b => b.prompts.map(p => p.id));
+                      if (allIds.length > 0) {
+                        try {
+                          await deletePromptsFromCloud(authUserRef.current.uid, allIds);
+                        } catch (err) {
+                          addToast(formatCloudError(err), 'error', 4000);
+                        }
+                      }
+                      try {
+                        await saveWorkspaceSettingsToCloud(authUserRef.current.uid, {
+                          options: freshDefaults,
+                          activeFields: {},
+                          lockedFields: {},
+                          autoRunMode: false,
+                          isAdvanced: false,
+                          activeKeyId,
+                          isDarkMode,
+                          viewScale,
+                          promptLayout,
+                          isCompactMode,
+                          canvasBackground,
+                        });
+                      } catch (err) {
+                        addToast(formatCloudError(err), 'error', 4000);
+                      }
+                    }
                     safeLocalStorage.removeItem('prompt_options');
                     safeLocalStorage.removeItem('prompt_session_history');
                     safeLocalStorage.removeItem('prompt_auto_run_mode');
@@ -4023,7 +4852,7 @@ export default function App() {
                     setAutoRunMode(false);
                     setAutoFilledFields({});
                     setUserOffFields({});
-                    setOptions(getFreshDefaultOptions());
+                    setOptions(freshDefaults);
                     setBatches([]);
                     setDisplayedPresets(getRandomPresets(4));
                     window.location.reload();
@@ -4083,10 +4912,16 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   const totalPrompts = batches.reduce((acc, b) => acc + (b.prompts?.length || 0), 0);
+                  const allIds = batchesRef.current.flatMap(b => b.prompts.map(p => p.id));
                   setBatches([]);
                   safeLocalStorage.setItem('prompt_session_history', '[]');
                   safeLocalStorage.removeItem('prompt_session_history');
                   setIsClearPromptsConfirmOpen(false);
+                  if (authUserRef.current && isProfileReadyRef.current && allIds.length > 0) {
+                    deletePromptsFromCloud(authUserRef.current.uid, allIds).catch((err) => {
+                      addToast(formatCloudError(err), 'error', 4000);
+                    });
+                  }
                   addToast(`Cleared all ${totalPrompts} prompt${totalPrompts > 1 ? 's' : ''} from workspace.`, 'success', 3000);
                 }}
                 className="flex-1 py-3 px-4 rounded-xl text-[12px] font-bold uppercase tracking-wider text-white bg-red-500 hover:bg-red-600 transition-colors shadow-lg shadow-red-500/25 cursor-pointer active:scale-95 text-center"
@@ -4169,7 +5004,11 @@ export default function App() {
 
             <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-400 text-xs flex items-start gap-2">
               <AlertTriangle size={15} className="shrink-0 mt-0.5" />
-              <span>This will delete keys from local storage. This action cannot be undone.</span>
+              <span>
+                {authUser
+                  ? 'This will permanently delete these keys from your encrypted cloud account and this device. This action cannot be undone.'
+                  : 'This will delete keys from local storage. This action cannot be undone.'}
+              </span>
             </div>
 
             <div className="flex gap-3 pt-1">
@@ -4251,6 +5090,22 @@ export default function App() {
                 >
                   <SlidersHorizontal size={13} className="shrink-0" />
                   <span className="truncate">Display & Preferences</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setConfigActiveTab('account')}
+                  className={`flex-1 sm:flex-initial flex items-center justify-center gap-2 px-3.5 sm:px-5 py-2 rounded-xl text-[11px] sm:text-xs font-bold uppercase tracking-wider transition-all duration-200 cursor-pointer ${
+                    configActiveTab === 'account'
+                      ? 'bg-white dark:bg-white/15 text-blue-600 dark:text-blue-400 shadow-sm border border-white/80 dark:border-white/10'
+                      : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <UserCheck size={13} className="shrink-0" />
+                  <span className="truncate">Account & Sync</span>
+                  {authUser && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                  )}
                 </button>
               </div>
             </div>
@@ -4575,16 +5430,25 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const invalidCount = apiKeys.filter(k => k.provider === activeProviderTab && k.status === 'invalid').length;
-                                  setApiKeys(prev => {
-                                    const next = prev.filter(k => !(k.provider === activeProviderTab && k.status === 'invalid'));
-                                    if (!next.some(k => k.id === activeKeyId)) {
-                                      const firstValid = next.find(k => k.provider === activeProviderTab && k.status === 'valid') || next[0];
-                                      setActiveKeyId(firstValid ? firstValid.id : '');
-                                    }
-                                    return next;
-                                  });
-                                  addToast(`Removed ${invalidCount} invalid key(s).`, 'info', 3000);
+                                  const invalidKeys = apiKeysRef.current.filter(
+                                    k => k.provider === activeProviderTab && k.status === 'invalid'
+                                  );
+                                  if (invalidKeys.length === 0) return;
+                                  const invalidIds = invalidKeys.map(k => k.id);
+                                  const invalidSet = new Set(invalidIds);
+                                  const next = apiKeysRef.current.filter(k => !invalidSet.has(k.id));
+                                  apiKeysRef.current = next;
+                                  setApiKeys(next);
+                                  if (!next.some(k => k.id === activeKeyId)) {
+                                    const firstValid = next.find(k => k.provider === activeProviderTab && k.status === 'valid') || next[0];
+                                    setActiveKeyId(firstValid ? firstValid.id : '');
+                                  }
+                                  if (authUserRef.current && isProfileReadyRef.current) {
+                                    deleteApiKeysFromCloud(authUserRef.current.uid, invalidIds).catch((err) => {
+                                      addToast(formatCloudError(err), 'error', 4000);
+                                    });
+                                  }
+                                  addToast(`Removed ${invalidIds.length} invalid key(s).`, 'info', 3000);
                                 }}
                                 className="text-amber-600 dark:text-amber-400 hover:underline flex items-center gap-1 cursor-pointer font-semibold"
                               >
@@ -4608,6 +5472,169 @@ export default function App() {
                 </div>
               </div>
             </div>
+            ) : configActiveTab === 'account' ? (
+              /* Account & Cloud Sync Tab */
+              <div className="p-4 sm:p-8 space-y-5 sm:space-y-6 flex-1 overflow-y-auto custom-scrollbar">
+                {authUser ? (
+                  <div className="space-y-5">
+                    <div className="p-5 sm:p-6 rounded-2xl bg-white/75 dark:bg-white/[0.04] border border-emerald-500/30 dark:border-emerald-400/20 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-center gap-4 min-w-0">
+                        {authUser.photoURL ? (
+                          <img
+                            src={authUser.photoURL}
+                            alt={authUser.displayName || 'Account'}
+                            referrerPolicy="no-referrer"
+                            className="w-14 h-14 rounded-2xl object-cover border border-slate-200 dark:border-white/15 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-14 h-14 rounded-2xl bg-blue-600 text-white text-lg font-black flex items-center justify-center shrink-0">
+                            {(authUser.displayName || authUser.email || 'U').slice(0, 1).toUpperCase()}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <h3 className="text-base font-black text-slate-900 dark:text-white truncate">
+                              {authUser.displayName || authUser.email?.split('@')[0] || 'Signed In User'}
+                            </h3>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 shrink-0">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                              Synced
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            {authUser.email}
+                          </p>
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mt-2">
+                            {isCloudSyncing
+                              ? 'Syncing prompts, settings & encrypted keys...'
+                              : `${stats.total} prompt${stats.total !== 1 ? 's' : ''} • ${apiKeys.length} encrypted API key${apiKeys.length !== 1 ? 's' : ''} • Settings synced`}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleSignOut}
+                        className="px-4 py-2.5 rounded-xl text-[11px] font-bold uppercase tracking-wider text-red-600 dark:text-red-400 bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 transition-colors cursor-pointer shrink-0 active:scale-95"
+                      >
+                        Sign Out
+                      </button>
+                    </div>
+
+                    {(pendingLocalBatches.length > 0 || pendingLocalKeys.length > 0) && (
+                      <div className="p-4 sm:p-5 rounded-2xl bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <ShieldCheck size={18} className="text-blue-500 shrink-0" />
+                          <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                            {[
+                              pendingLocalBatches.length > 0
+                                ? `${pendingLocalBatches.reduce((sum, b) => sum + b.prompts.length, 0)} local prompt(s)`
+                                : '',
+                              pendingLocalKeys.length > 0
+                                ? `${pendingLocalKeys.length} local API key(s)`
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' & ')}{' '}
+                            from before login are ready to encrypt &amp; save to your account.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={handleSavePendingLocalToCloud}
+                            disabled={isImportingLocalToCloud}
+                            className="px-3.5 py-2 rounded-xl text-[11px] font-bold uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            {isImportingLocalToCloud ? 'Encrypting...' : 'Encrypt & Save'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDismissPendingLocal}
+                            disabled={isImportingLocalToCloud}
+                            className="px-3 py-2 rounded-xl text-[11px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white bg-black/[0.05] dark:bg-white/[0.06] transition-colors cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                      <div className="p-4 rounded-2xl bg-slate-50/80 dark:bg-white/[0.03] border border-slate-200/80 dark:border-white/[0.08]">
+                        <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100 mb-1">
+                          <Lock size={14} className="text-emerald-500" />
+                          <span>AES-256-GCM Vault</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          API keys are encrypted in your browser with AES-256-GCM before upload and bound to your account ID. Plaintext keys are never saved to cloud or browser storage while signed in.
+                        </p>
+                      </div>
+                      <div className="p-4 rounded-2xl bg-slate-50/80 dark:bg-white/[0.03] border border-slate-200/80 dark:border-white/[0.08]">
+                        <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100 mb-1">
+                          <Database size={14} className="text-blue-500" />
+                          <span>Full Workspace Sync</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Your generated prompts, prompt builder parameters, Auto-Run mode, and encrypted API keys restore automatically whenever you sign in.
+                        </p>
+                      </div>
+                      <div className="p-4 rounded-2xl bg-slate-50/80 dark:bg-white/[0.03] border border-slate-200/80 dark:border-white/[0.08]">
+                        <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100 mb-1">
+                          <ShieldCheck size={14} className="text-cyan-500" />
+                          <span>Zero-Leak Sign Out</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Database rules strictly lock every document to your verified Google account. Signing out wipes all keys and prompts from this device.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-6 sm:p-8 rounded-2xl bg-white/75 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/[0.08] flex flex-col items-center text-center space-y-5 max-w-lg mx-auto">
+                    <div className="w-14 h-14 rounded-2xl bg-blue-500/12 border border-blue-500/25 text-blue-500 flex items-center justify-center shadow-sm">
+                      <UserCheck size={26} />
+                    </div>
+                    <div className="space-y-1.5">
+                      <h3 className="text-base sm:text-lg font-black text-slate-900 dark:text-white tracking-tight">
+                        Sign In to Sync Prompts, Settings &amp; API Keys
+                      </h3>
+                      <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        Connect your Google account to securely encrypt and sync your API keys, prompt settings, and generated prompts across sessions.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleSignIn}
+                      disabled={isSigningIn || !authReady}
+                      className="w-full sm:w-auto min-w-[230px] px-6 py-3 rounded-xl text-xs font-bold uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/25 transition-all active:scale-95 flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {isSigningIn ? (
+                        <Loader2 size={15} className="animate-spin" />
+                      ) : (
+                        <UserCheck size={15} />
+                      )}
+                      <span>{isSigningIn ? 'Signing in...' : 'Continue with Google'}</span>
+                    </button>
+
+                    {(stats.total > 0 || apiKeys.length > 0) && (
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 bg-slate-100/90 dark:bg-white/[0.04] px-3.5 py-2 rounded-xl border border-slate-200/70 dark:border-white/[0.06]">
+                        Found{' '}
+                        <span className="font-bold text-slate-800 dark:text-slate-200">
+                          {[
+                            stats.total > 0 ? `${stats.total} local prompt${stats.total !== 1 ? 's' : ''}` : '',
+                            apiKeys.length > 0 ? `${apiKeys.length} local API key${apiKeys.length !== 1 ? 's' : ''}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' & ')}
+                        </span>{' '}
+                        on this device — you can encrypt &amp; save them right after signing in.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             ) : (
               /* Display & System Preferences Tab */
               <div className="p-4 sm:p-8 space-y-5 sm:space-y-6 flex-1 overflow-y-auto custom-scrollbar">

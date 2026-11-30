@@ -1,3 +1,10 @@
+function redactSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/\b(AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z._-]{10,}|gsk_[0-9A-Za-z_-]{10,}|sk-or-v1-[0-9A-Za-z_-]{10,})\b/g, "[REDACTED]");
+}
+
 function isKeyAuthFailure(msgLower: string, status: number): boolean {
   return (
     status === 401 ||
@@ -29,7 +36,8 @@ export default async function handler(req: any, res: any) {
 
     const tryStandard = async () => {
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(keyToTest)}`
+        `https://generativelanguage.googleapis.com/v1beta/models`,
+        { headers: { "x-goog-api-key": keyToTest } }
       );
       if (response.ok) return { ok: true as const, status: 200, error: "" };
       const errText = await response.text();
@@ -37,7 +45,7 @@ export default async function handler(req: any, res: any) {
       try {
         parsedMsg = JSON.parse(errText).error?.message || errText;
       } catch {}
-      return { ok: false as const, status: response.status, error: parsedMsg };
+      return { ok: false as const, status: response.status, error: redactSecrets(parsedMsg) };
     };
 
     const tryVertexExpress = async () => {
@@ -65,7 +73,7 @@ export default async function handler(req: any, res: any) {
         }
         if (isKeyAuthFailure(lastMsg.toLowerCase(), lastStatus)) break;
       }
-      return { ok: false as const, status: lastStatus, error: lastMsg };
+      return { ok: false as const, status: lastStatus, error: redactSecrets(lastMsg) };
     };
 
     const checks = keyToTest.startsWith("AQ.")
@@ -86,8 +94,8 @@ export default async function handler(req: any, res: any) {
 
     res
       .status(primaryFailure?.status || 400)
-      .json({ error: primaryFailure?.error || "Gemini API verification failed" });
+      .json({ error: redactSecrets(primaryFailure?.error || "Gemini API verification failed") });
   } catch (error: any) {
-    res.status(500).json({ error: error?.message || "Gemini API verification failed" });
+    res.status(500).json({ error: redactSecrets(error?.message || "Gemini API verification failed") });
   }
 }

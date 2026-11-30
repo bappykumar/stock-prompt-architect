@@ -96,6 +96,14 @@ async function startServer() {
 
   app.use(express.json({ limit: "50mb" }));
 
+  const redactSecrets = (msg: string): string =>
+    String(msg || "")
+      .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+      .replace(
+        /\b(AIza[0-9A-Za-z\-_]{20,}|AQ\.[0-9A-Za-z\-_.]{12,}|gsk_[0-9A-Za-z\-_]{16,}|sk-or-v1-[0-9A-Za-z\-_]{16,})\b/g,
+        "[REDACTED]"
+      );
+
   // Test a Gemini API key (or the server's configured GEMINI_API_KEY)
   app.post("/api/gemini/test-key", async (req, res) => {
     try {
@@ -108,7 +116,10 @@ async function startServer() {
 
       const tryStandard = async () => {
         const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(keyToTest)}`
+          "https://generativelanguage.googleapis.com/v1beta/models",
+          {
+            headers: { "x-goog-api-key": keyToTest },
+          }
         );
         if (response.ok) return { ok: true as const, status: 200, error: "" };
         const errText = await response.text();
@@ -116,7 +127,7 @@ async function startServer() {
         try {
           parsedMsg = JSON.parse(errText).error?.message || errText;
         } catch {}
-        return { ok: false as const, status: response.status, error: parsedMsg };
+        return { ok: false as const, status: response.status, error: redactSecrets(parsedMsg) };
       };
 
       const tryVertexExpress = async () => {
@@ -142,9 +153,10 @@ async function startServer() {
           } catch {
             lastMsg = errText;
           }
+          lastMsg = redactSecrets(lastMsg);
           if (isKeyAuthFailure(lastMsg.toLowerCase(), lastStatus)) break;
         }
-        return { ok: false as const, status: lastStatus, error: lastMsg };
+        return { ok: false as const, status: lastStatus, error: redactSecrets(lastMsg) };
       };
 
       const checks = keyToTest.startsWith("AQ.")
@@ -159,17 +171,17 @@ async function startServer() {
           return;
         }
         if (!primaryFailure) {
-          primaryFailure = { status: result.status, error: result.error };
+          primaryFailure = { status: result.status, error: redactSecrets(result.error) };
         }
       }
 
       res
         .status(primaryFailure?.status || 400)
-        .json({ error: primaryFailure?.error || "Gemini API verification failed" });
+        .json({ error: redactSecrets(primaryFailure?.error || "Gemini API verification failed") });
     } catch (error: any) {
       res
         .status(getHttpStatusFromError(error))
-        .json({ error: error?.message || "Gemini API verification failed" });
+        .json({ error: redactSecrets(error?.message || "Gemini API verification failed") });
     }
   });
 
