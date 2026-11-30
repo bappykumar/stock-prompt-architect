@@ -1222,6 +1222,17 @@ export default function App() {
       return '';
     }
   });
+  const apiKeysRef = useRef<ApiKeyRecord[]>(apiKeys);
+  const activeKeyIdRef = useRef<string>(activeKeyId);
+  const rateLimitedKeysRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    apiKeysRef.current = apiKeys;
+  }, [apiKeys]);
+
+  useEffect(() => {
+    activeKeyIdRef.current = activeKeyId;
+  }, [activeKeyId]);
 
   const [newKeyInput, setNewKeyInput] = useState("");
   const [activeProviderTab, setActiveProviderTab] = useState<'gemini' | 'groq' | 'mistral' | 'openrouter'>('gemini');
@@ -1626,7 +1637,9 @@ export default function App() {
       status: 'untested',
       addedAt: Date.now()
     };
-    setApiKeys(prev => [...prev, newKey]);
+    const nextKeys = [...apiKeysRef.current, newKey];
+    apiKeysRef.current = nextKeys;
+    setApiKeys(nextKeys);
     if (detectedProvider !== activeProviderTab) {
       setActiveProviderTab(detectedProvider);
       const modelsForProvider = OPTIONS.model.filter(m => m.provider === detectedProvider);
@@ -1634,7 +1647,10 @@ export default function App() {
         setOptions(prev => ({ ...prev, model: modelsForProvider[0].value as any }));
       }
     }
-    if (!activeKeyId) setActiveKeyId(newKey.id);
+    if (!activeKeyIdRef.current) {
+      activeKeyIdRef.current = newKey.id;
+      setActiveKeyId(newKey.id);
+    }
     setNewKeyInput("");
     
     // Pass newKey directly so auto-test doesn't read a stale apiKeys closure
@@ -1644,17 +1660,21 @@ export default function App() {
   };
 
   const handleRemoveKey = (id: string) => {
-    setApiKeys(prev => prev.filter(k => k.id !== id));
+    rateLimitedKeysRef.current.delete(id);
+    const nextKeys = apiKeysRef.current.filter(k => k.id !== id);
+    apiKeysRef.current = nextKeys;
+    setApiKeys(nextKeys);
   };
 
   const handleTestKey = async (id: string, recordOverride?: ApiKeyRecord) => {
-    const keyRecord = recordOverride || apiKeys.find(k => k.id === id);
+    const keyRecord = recordOverride || apiKeysRef.current.find(k => k.id === id);
     if (!keyRecord) return;
     
     setApiKeys(prev => prev.map(k => k.id === id ? { ...k, status: 'testing', errorMessage: undefined } : k));
     
     try {
       await testApiKey(keyRecord.key, keyRecord.provider);
+      rateLimitedKeysRef.current.delete(id);
       setApiKeys(prev => prev.map(k => k.id === id ? { ...k, status: 'valid', errorMessage: undefined } : k));
       addToast(`API Key for ${PROVIDERS.find(p => p.id === keyRecord.provider)?.name || keyRecord.provider} verified successfully!`, 'success', 3000);
     } catch (error: any) {
@@ -1915,35 +1935,69 @@ export default function App() {
     ) => Promise<T>,
     providerOverride?: 'gemini' | 'groq' | 'mistral' | 'openrouter',
     strictProvider: boolean = false,
-    stage: 'analyzing' | 'generating' = 'generating'
+    stage: 'analyzing' | 'generating' = 'generating',
+    modelOverride?: string
   ): Promise<T> => {
-    const activeModelObj = OPTIONS.model.find(m => m.value === options.model);
+    const effectiveModel = modelOverride || options.model;
+    const activeModelObj = OPTIONS.model.find(m => m.value === effectiveModel);
     const requiredProvider = providerOverride || (activeModelObj ? (activeModelObj as any).provider as 'gemini'|'groq'|'mistral'|'openrouter' : 'gemini');
 
-    const allKeys = apiKeys.map(k => ({ ...k, provider: (k.provider || 'gemini') as 'gemini'|'groq'|'mistral'|'openrouter' }));
+    // Always read latest refs so Step 2 (Generate) in Auto-Run sees key rotations/invalidations from Step 1 (Analyze) immediately
+    const latestKeys = apiKeysRef.current;
+    const latestActiveKeyId = activeKeyIdRef.current;
+    const now = Date.now();
+    // Prune expired 429 cooldowns
+    rateLimitedKeysRef.current.forEach((until, id) => {
+      if (until <= now) rateLimitedKeysRef.current.delete(id);
+    });
+
+    const allKeys = latestKeys.map(k => ({ ...k, provider: (k.provider || 'gemini') as 'gemini'|'groq'|'mistral'|'openrouter' }));
 
     // Prioritize the requested provider's keys
     const preferredKeys = allKeys.filter(k => k.provider === requiredProvider);
     const otherKeys = strictProvider ? [] : allKeys.filter(k => k.provider !== requiredProvider);
 
-    // Rotate preferred keys so activeKeyId (if it's preferred) is first, and always prioritize valid/untested keys ahead of invalid keys
+    // Rotate preferred keys so activeKeyId (if it's preferred) is first, and prioritize healthy valid > untested > 429-cooled > invalid
     let prioritizedPreferred = [];
-    const currentIdx = preferredKeys.findIndex(k => k.id === activeKeyId);
+    const currentIdx = preferredKeys.findIndex(k => k.id === latestActiveKeyId);
     if (currentIdx !== -1) {
       prioritizedPreferred = [...preferredKeys.slice(currentIdx), ...preferredKeys.slice(0, currentIdx)];
     } else {
       prioritizedPreferred = [...preferredKeys];
     }
 
-    const statusWeight = (status?: string) => (status === 'valid' ? 0 : status === 'untested' || status === 'testing' ? 1 : 2);
-    prioritizedPreferred.sort((a, b) => statusWeight(a.status) - statusWeight(b.status));
-    otherKeys.sort((a, b) => statusWeight(a.status) - statusWeight(b.status));
+    const getKeyWeight = (k: { id: string; status?: string }) => {
+      if (k.status === 'invalid') return 3;
+      const cooledUntil = rateLimitedKeysRef.current.get(k.id);
+      if (cooledUntil && cooledUntil > now) return 2;
+      return k.status === 'valid' ? 0 : 1;
+    };
+    prioritizedPreferred.sort((a, b) => getKeyWeight(a) - getKeyWeight(b));
+    otherKeys.sort((a, b) => getKeyWeight(a) - getKeyWeight(b));
 
     const serverGeminiFallback = { id: 'system', key: '', provider: 'gemini' as const };
-    let keysToTry = [...prioritizedPreferred, ...otherKeys];
+    // If all preferred keys are currently on 429 cooldown or invalid, put healthy otherKeys ahead of cooled/invalid preferred keys
+    const healthyPreferred = prioritizedPreferred.filter(k => getKeyWeight(k) < 2);
+    const degradedPreferred = prioritizedPreferred.filter(k => getKeyWeight(k) >= 2);
+    const healthyOther = otherKeys.filter(k => getKeyWeight(k) < 2);
+    const degradedOther = otherKeys.filter(k => getKeyWeight(k) >= 2);
+
+    let keysToTry: Array<{ id: string; key: string; provider: 'gemini'|'groq'|'mistral'|'openrouter'; status?: string }> = [
+      ...healthyPreferred,
+      ...healthyOther,
+    ];
 
     if (requiredProvider === 'gemini' || !strictProvider) {
-      keysToTry.push(serverGeminiFallback);
+      const serverCooled = (rateLimitedKeysRef.current.get('system') || 0) > now;
+      if (!serverCooled) {
+        keysToTry.push(serverGeminiFallback);
+      }
+      keysToTry.push(...degradedPreferred, ...degradedOther);
+      if (serverCooled) {
+        keysToTry.push(serverGeminiFallback);
+      }
+    } else {
+      keysToTry.push(...degradedPreferred, ...degradedOther);
     }
 
     if (keysToTry.length === 0) {
@@ -1970,7 +2024,7 @@ export default function App() {
         return autoFillMode === 'image' ? 'google/gemma-3-27b-it:free' : 'meta-llama/llama-3.3-70b-instruct:free';
       }
       if (fallbackModel) return fallbackModel;
-      return options.model;
+      return effectiveModel;
     };
 
     const firstKey = keysToTry[0];
@@ -1978,6 +2032,8 @@ export default function App() {
       firstKey && firstKey.provider !== requiredProvider
         ? OPTIONS.model.find(m => (m as any).provider === firstKey.provider)?.value
         : undefined;
+    const initialRequestedModel = firstKey ? getInitialModelForKey(firstKey, firstFallbackModel) : effectiveModel;
+    const initialRequestedProvider = firstKey?.provider || requiredProvider;
 
     setApiTrackerState({
       visible: true,
@@ -1987,14 +2043,19 @@ export default function App() {
       currentKeyId: firstKey?.id || null,
       currentKeyLabel: firstKey ? getMaskedKeyLabel(firstKey) : null,
       currentProvider: firstKey?.provider?.toUpperCase() || null,
-      currentModel: firstKey ? getInitialModelForKey(firstKey, firstFallbackModel) : options.model,
+      currentModel: initialRequestedModel,
       attempt: 1,
       maxAttempts: firstKey?.id === 'system' ? 1 : maxRetriesPerKey,
       failedKeys: [],
       statusMessage: stage === 'analyzing' ? 'ANALYZING REFERENCE...' : 'ESTABLISHING CONNECTION...'
     });
 
+    let lastUsedProvider: string = initialRequestedProvider;
+    let lastUsedModel: string = initialRequestedModel;
+
     const handleAttemptUpdate = (info: { provider: 'gemini'|'groq'|'mistral'|'openrouter'; model: string; statusMessage?: string }) => {
+      lastUsedProvider = info.provider;
+      lastUsedModel = info.model;
       setApiTrackerState(prev => ({
         ...prev,
         currentProvider: info.provider.toUpperCase(),
@@ -2018,6 +2079,8 @@ export default function App() {
 
       const retriesForThisKey = keyRecord.id === 'system' ? 1 : maxRetriesPerKey;
       const expectedModelForKey = getInitialModelForKey(keyRecord, fallbackModel);
+      lastUsedProvider = keyRecord.provider;
+      lastUsedModel = expectedModelForKey;
 
       for (let attempt = 1; attempt <= retriesForThisKey; attempt++) {
         try {
@@ -2041,12 +2104,33 @@ export default function App() {
                     : `GENERATING VIA ${keyRecord.provider.toUpperCase()}...`
           }));
           const result = await operation(keyRecord, fallbackModel, handleAttemptUpdate);
+          rateLimitedKeysRef.current.delete(keyRecord.id);
           if (keyRecord.id !== 'system') {
-            if (keyRecord.id !== activeKeyId) {
+            if (keyRecord.id !== activeKeyIdRef.current) {
+              activeKeyIdRef.current = keyRecord.id;
               setActiveKeyId(keyRecord.id);
             }
-            setApiKeys(prev => prev.map(k => k.id === keyRecord.id ? { ...k, status: 'valid', errorMessage: undefined } : k));
+            const nextKeys = apiKeysRef.current.map(k =>
+              k.id === keyRecord.id ? { ...k, status: 'valid' as const, errorMessage: undefined } : k
+            );
+            apiKeysRef.current = nextKeys;
+            setApiKeys(nextKeys);
           }
+
+          // Notify user clearly if key rotation or model fallback occurred
+          const rotatedOrSwitched =
+            keyIdx > 0 ||
+            lastUsedProvider !== initialRequestedProvider ||
+            lastUsedModel !== initialRequestedModel;
+          if (rotatedOrSwitched) {
+            const matchedModelLabel = OPTIONS.model.find(m => m.value === lastUsedModel)?.label || lastUsedModel;
+            addToast(
+              `Auto-switched to ${lastUsedProvider.toUpperCase()} • ${matchedModelLabel} (${maskedKey})`,
+              'info',
+              3500
+            );
+          }
+
           setApiTrackerState(prev => ({ ...prev, statusMessage: 'TRANSMISSION COMPLETE.', visible: false }));
           return result;
         } catch (err: any) {
@@ -2068,13 +2152,16 @@ export default function App() {
             errLower.includes('ip_referer_blocked') ||
             errLower.includes('project deleted');
 
-          const isImmediateRotateError =
-            isPermanentAuthError ||
-            errLower.includes('404') ||
+          const isRateLimitError =
             errLower.includes('429') ||
             errLower.includes('quota') ||
             errLower.includes('resource_exhausted') ||
-            errLower.includes('rate limit') ||
+            errLower.includes('rate limit');
+
+          const isImmediateRotateError =
+            isPermanentAuthError ||
+            isRateLimitError ||
+            errLower.includes('404') ||
             errLower.includes('not found') ||
             errLower.includes('decommissioned');
 
@@ -2083,10 +2170,18 @@ export default function App() {
           
           if (isLastAttempt) {
              setApiTrackerState(prev => ({ ...prev, failedKeys: [...prev.failedKeys, keyRecord.id] }));
-             // Mark permanently invalid user keys so they are deprioritized on future runs
+             if (isRateLimitError) {
+               // Cooldown rate-limited key for 60s so immediate next step/click skips it cleanly
+               rateLimitedKeysRef.current.set(keyRecord.id, Date.now() + 60_000);
+             }
+             // Mark permanently invalid user keys synchronously so they are deprioritized immediately
              if (keyRecord.id !== 'system' && isPermanentAuthError) {
                const cleanErr = formatApiErrorMessage(err, keyRecord.provider);
-               setApiKeys(prev => prev.map(k => k.id === keyRecord.id ? { ...k, status: 'invalid', errorMessage: cleanErr } : k));
+               const nextKeys = apiKeysRef.current.map(k =>
+                 k.id === keyRecord.id ? { ...k, status: 'invalid' as const, errorMessage: cleanErr } : k
+               );
+               apiKeysRef.current = nextKeys;
+               setApiKeys(nextKeys);
              }
           }
 
@@ -2526,7 +2621,7 @@ export default function App() {
       const results = await executeWithKeyRotation((keyRecord, fallbackModel, onAttempt) => {
         const passedOptions = fallbackModel ? { ...effectiveOptions, model: fallbackModel } : effectiveOptions;
         return generateStockPrompts(passedOptions, keyRecord.key, history, keyRecord.provider, false, 0, onAttempt);
-      }, undefined, false, 'generating');
+      }, undefined, false, 'generating', effectiveOptions.model);
 
       const validResults = results.filter(r => r && typeof r.text === 'string' && r.text.trim().length > 0);
       if (validResults.length === 0) {
@@ -4184,10 +4279,21 @@ export default function App() {
                     <button
                       key={p.id}
                       onClick={() => {
-                        setActiveProviderTab(p.id as any);
-                        const modelsForProvider = OPTIONS.model.filter(m => m.provider === p.id);
+                        const targetProvider = p.id as 'gemini' | 'groq' | 'mistral' | 'openrouter';
+                        setActiveProviderTab(targetProvider);
+                        const modelsForProvider = OPTIONS.model.filter(m => m.provider === targetProvider);
                         if (modelsForProvider.length > 0 && !modelsForProvider.find(m => m.value === options.model)) {
                           setOptions(prev => ({...prev, model: modelsForProvider[0].value as any}));
+                        }
+                        // Also align activeKeyId to a key from the selected provider so UI selection & rotation stay in sync
+                        const currentKey = apiKeys.find(k => k.id === activeKeyId);
+                        if (!currentKey || currentKey.provider !== targetProvider) {
+                          const providerKeys = apiKeys.filter(k => k.provider === targetProvider);
+                          const bestKey = providerKeys.find(k => k.status === 'valid') || providerKeys.find(k => k.status !== 'invalid') || providerKeys[0];
+                          if (bestKey) {
+                            activeKeyIdRef.current = bestKey.id;
+                            setActiveKeyId(bestKey.id);
+                          }
                         }
                       }}
                       className={`py-2 sm:py-3 px-2 sm:px-4 rounded-xl flex items-center justify-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-bold transition-all ${activeProviderTab === p.id ? 'bg-white/90 dark:bg-white/[0.15] text-blue-600 dark:text-blue-400 shadow-sm border border-white/80 dark:border-white/10' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
@@ -4413,10 +4519,19 @@ export default function App() {
                         <div className="space-y-3 overflow-y-auto max-h-[250px] custom-scrollbar pr-2">
                           {apiKeys.filter(k => k.provider === activeProviderTab).map(k => (
                             <div key={k.id} className={`flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-xl border transition-colors gap-2.5 sm:gap-3 ${activeKeyId === k.id ? 'border-blue-500 bg-blue-50 dark:bg-blue-900/10' : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'}`}>
-                                 <div className="flex items-center gap-2.5 overflow-hidden min-w-0 flex-1">
+                                 <div
+                                   onClick={() => {
+                                     activeKeyIdRef.current = k.id;
+                                     setActiveKeyId(k.id);
+                                     const modelsForKey = OPTIONS.model.filter(m => m.provider === k.provider);
+                                     if (modelsForKey.length > 0 && !modelsForKey.find(m => m.value === options.model)) {
+                                       setOptions(prev => ({ ...prev, model: modelsForKey[0].value as any }));
+                                     }
+                                   }}
+                                   className="flex items-center gap-2.5 overflow-hidden min-w-0 flex-1 cursor-pointer"
+                                 >
                                    <div 
-                                     onClick={() => setActiveKeyId(k.id)}
-                                     className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 cursor-pointer transition-colors ${activeKeyId === k.id ? 'border-blue-500' : 'border-slate-300 dark:border-slate-600'}`}
+                                     className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-colors ${activeKeyId === k.id ? 'border-blue-500' : 'border-slate-300 dark:border-slate-600'}`}
                                    >
                                      {activeKeyId === k.id && <div className="w-2 h-2 bg-blue-500 rounded-full" />}
                                    </div>

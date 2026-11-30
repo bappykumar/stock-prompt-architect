@@ -346,7 +346,12 @@ async function startServer() {
             lastErr = innerErr;
             const status = getHttpStatusFromError(innerErr);
             const msg = String(innerErr?.message || "").toLowerCase();
+            // If a heavy/preview model hits per-model quota on a custom key, try lighter flash fallback before giving up on the key
             if (status === 429) {
+              const isHeavyModel = m.includes("pro") || isGemini4Model(m);
+              if (hasCustomKey && isHeavyModel && candidateModels.indexOf(m) < candidateModels.length - 1) {
+                continue;
+              }
               throw innerErr;
             }
             if (isKeyAuthFailure(msg, status)) {

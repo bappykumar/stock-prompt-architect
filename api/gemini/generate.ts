@@ -114,6 +114,10 @@ export default async function handler(req: any, res: any) {
           }
           const errLower = lastErrMsg.toLowerCase();
           if (response.status === 429 || errLower.includes("resource_exhausted") || errLower.includes("quota")) {
+            const isHeavyModel = m.includes("pro") || m.startsWith("gemini-4-");
+            if (customKey && isHeavyModel && candidateModels.indexOf(m) < candidateModels.length - 1) {
+              continue;
+            }
             rateLimited = true;
             break;
           }
