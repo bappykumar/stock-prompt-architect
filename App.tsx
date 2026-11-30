@@ -18,6 +18,7 @@ import { generateStockPrompts, testApiKey, analyzeReferenceAndSuggestSettings, f
 import { QUICK_START_PRESETS } from './presets';
 import { onAuthStateChanged, signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
+import firebaseConfig from './firebase-applet-config.json';
 import {
   ensureUserProfile,
   subscribeUserPrompts,
@@ -1208,6 +1209,7 @@ export default function App() {
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
+  const [unauthorizedDomainHost, setUnauthorizedDomainHost] = useState<string | null>(null);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
   const [pendingLocalBatches, setPendingLocalBatches] = useState<PromptBatch[]>([]);
   const [pendingLocalKeys, setPendingLocalKeys] = useState<ApiKeyRecord[]>([]);
@@ -1950,6 +1952,7 @@ export default function App() {
 
   const handleSignIn = useCallback(async () => {
     setIsSigningIn(true);
+    setUnauthorizedDomainHost(null);
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const name = result.user.displayName || result.user.email || 'Account';
@@ -1957,6 +1960,20 @@ export default function App() {
     } catch (err: any) {
       const code = err?.code || '';
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setUnauthorizedDomainHost(host || 'current-domain');
+        addToast(
+          `Domain "${host}" is not authorized in Firebase Auth yet. Add it in Firebase Console → Authentication → Settings → Authorized domains.`,
+          'error',
+          6500
+        );
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        addToast('Popup blocked by browser. Please allow popups for this site and try again.', 'error', 5000);
         return;
       }
       addToast(err?.message || 'Google sign-in failed. Please try again.', 'error', 4500);
@@ -5617,6 +5634,44 @@ export default function App() {
                       )}
                       <span>{isSigningIn ? 'Signing in...' : 'Continue with Google'}</span>
                     </button>
+
+                    {unauthorizedDomainHost && (
+                      <div className="w-full text-left p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2.5">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle size={15} className="text-amber-500 shrink-0 mt-0.5" />
+                          <div className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+                            <p className="font-bold">Domain Authorization Required</p>
+                            <p className="mt-0.5 text-amber-700/90 dark:text-amber-300/90">
+                              Add this domain in Firebase Console → Authentication → Settings → Authorized domains, then sign in again:
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <code className="flex-1 min-w-0 truncate px-2.5 py-1.5 rounded-lg bg-black/10 dark:bg-black/40 text-[11px] font-mono text-slate-900 dark:text-amber-100 border border-amber-500/20">
+                            {unauthorizedDomainHost}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(unauthorizedDomainHost);
+                              addToast('Domain copied! Paste it into Firebase Authorized domains.', 'info', 3000);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                          >
+                            <Copy size={11} />
+                            <span>Copy</span>
+                          </button>
+                        </div>
+                        <a
+                          href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          <span>Open Firebase Authorized Domains →</span>
+                        </a>
+                      </div>
+                    )}
 
                     {(stats.total > 0 || apiKeys.length > 0) && (
                       <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 bg-slate-100/90 dark:bg-white/[0.04] px-3.5 py-2 rounded-xl border border-slate-200/70 dark:border-white/[0.06]">
