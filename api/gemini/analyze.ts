@@ -51,10 +51,6 @@ export default async function handler(req: any, res: any) {
       return { text: item.text || "" };
     });
 
-    const candidateModels = customKey
-      ? ["gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite", "gemini-4-hydrogen"]
-      : ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"];
-
     const standardEndpoint = (m: string) => ({
       isVertex: false,
       url: `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,
@@ -66,9 +62,12 @@ export default async function handler(req: any, res: any) {
       headers: { "Content-Type": "application/json" } as Record<string, string>,
     });
 
-    const endpoints = isVertexKey
-      ? [vertexEndpoint, standardEndpoint]
-      : [standardEndpoint, vertexEndpoint];
+    const endpoints = isVertexKey ? [vertexEndpoint] : [standardEndpoint];
+    const candidateModels = isVertexKey
+      ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+      : customKey
+        ? ["gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"]
+        : ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"];
 
     let rawText = "";
     let usedModel = "";
@@ -80,7 +79,7 @@ export default async function handler(req: any, res: any) {
       let rateLimited = false;
       for (const m of candidateModels) {
         const ep = buildEndpoint(m);
-        if (ep.isVertex && m.startsWith("gemini-4-")) continue;
+        if (ep.isVertex && (m.startsWith("gemini-4-") || m === "gemini-flash-latest")) continue;
 
         const generationConfig: Record<string, any> = {
           responseMimeType: "application/json",
@@ -89,14 +88,23 @@ export default async function handler(req: any, res: any) {
           generationConfig.thinkingConfig = { thinkingBudget: 0 };
         }
 
-        const response = await fetch(ep.url, {
-          method: "POST",
-          headers: ep.headers,
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: restParts }],
-            generationConfig,
-          }),
-        });
+        let response: Response;
+        try {
+          response = await fetch(ep.url, {
+            method: "POST",
+            headers: ep.headers,
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: restParts }],
+              generationConfig,
+            }),
+            signal: AbortSignal.timeout(22000),
+          });
+        } catch (fetchErr: any) {
+          const isTimeout = fetchErr?.name === "TimeoutError" || fetchErr?.name === "AbortError" || String(fetchErr?.message || "").toLowerCase().includes("timeout");
+          lastStatus = isTimeout ? 504 : 502;
+          lastErrMsg = isTimeout ? `Gemini analyze (${m}) timed out (504)` : (fetchErr?.message || "Network error");
+          break;
+        }
 
         if (response.ok) {
           const data = await response.json();

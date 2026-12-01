@@ -23,26 +23,51 @@ const ai = serverApiKey
 function getGeminiClients(customApiKey?: string): GoogleGenAI[] {
   const trimmed = customApiKey?.trim();
   if (trimmed && trimmed !== serverApiKey) {
-    const standardClient = new GoogleGenAI({
-      apiKey: trimmed,
-      httpOptions: {
-        apiVersion: "v1beta",
-        headers: { "User-Agent": "aistudio-build" },
-      },
-    });
-    const vertexExpressClient = new GoogleGenAI({
-      vertexai: true,
-      apiKey: trimmed,
-      httpOptions: {
-        apiVersion: "v1beta1",
-        headers: { "User-Agent": "aistudio-build" },
-      },
-    });
-    return trimmed.startsWith("AQ.")
-      ? [vertexExpressClient, standardClient]
-      : [standardClient, vertexExpressClient];
+    // Vertex AI Express keys (AQ.*) ONLY work on Vertex AI; standard AIza* keys ONLY work on Generative Language API.
+    // Never waste time trying an incompatible endpoint that will stall or reject the key.
+    if (trimmed.startsWith("AQ.")) {
+      return [
+        new GoogleGenAI({
+          vertexai: true,
+          apiKey: trimmed,
+          httpOptions: {
+            apiVersion: "v1beta1",
+            timeout: 28000,
+            headers: { "User-Agent": "aistudio-build" },
+          },
+        }),
+      ];
+    }
+    return [
+      new GoogleGenAI({
+        apiKey: trimmed,
+        httpOptions: {
+          apiVersion: "v1beta",
+          timeout: 28000,
+          headers: { "User-Agent": "aistudio-build" },
+        },
+      }),
+    ];
   }
   return ai ? [ai] : [];
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err: any = new Error(`${label} timed out after ${Math.round(ms / 1000)}s (504)`);
+          err.status = 504;
+          reject(err);
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 const isGemini4Model = (modelName: string) =>
@@ -68,12 +93,13 @@ function getHttpStatusFromError(error: any): number {
   const directStatus = Number(error?.status || error?.statusCode || error?.code);
   if (directStatus >= 400 && directStatus < 600) return directStatus;
   const msg = String(error?.message || "").toLowerCase();
+  if (msg.includes("504") || msg.includes("timed out") || msg.includes("timeout")) return 504;
   if (msg.includes("429") || msg.includes("resource_exhausted") || msg.includes("quota") || msg.includes("rate limit")) return 429;
   if (msg.includes("401") || msg.includes("unauthenticated")) return 401;
   if (msg.includes("403") || msg.includes("permission_denied") || msg.includes("forbidden") || msg.includes("referer")) return 403;
   if (msg.includes("api_key_invalid") || msg.includes("api key not valid")) return 400;
   if (msg.includes("404") || msg.includes("not found")) return 404;
-  if (msg.includes("503") || msg.includes("unavailable")) return 503;
+  if (msg.includes("503") || msg.includes("unavailable") || msg.includes("overloaded")) return 503;
   return 500;
 }
 
@@ -119,6 +145,7 @@ async function startServer() {
           "https://generativelanguage.googleapis.com/v1beta/models",
           {
             headers: { "x-goog-api-key": keyToTest },
+            signal: AbortSignal.timeout(12000),
           }
         );
         if (response.ok) return { ok: true as const, status: 200, error: "" };
@@ -143,6 +170,7 @@ async function startServer() {
               body: JSON.stringify({
                 contents: [{ role: "user", parts: [{ text: "ping" }] }],
               }),
+              signal: AbortSignal.timeout(12000),
             }
           );
           if (vertexRes.ok) return { ok: true as const, status: 200, error: "" };
@@ -160,7 +188,7 @@ async function startServer() {
       };
 
       const checks = keyToTest.startsWith("AQ.")
-        ? [tryVertexExpress, tryStandard]
+        ? [tryVertexExpress]
         : [tryStandard, tryVertexExpress];
 
       let primaryFailure: { status: number; error: string } | null = null;
@@ -196,25 +224,18 @@ async function startServer() {
       }
 
       const hasCustomKey = Boolean(apiKey?.trim());
-      const candidateModels = hasCustomKey
-        ? [
-            "gemini-2.5-flash",
-            "gemini-flash-latest",
-            "gemini-3.1-flash-lite",
-            "gemini-4-hydrogen",
-          ]
-        : [
-            "gemini-4-hydrogen",
-            "gemini-2.5-flash",
-            "gemini-flash-latest",
-            "gemini-3.1-flash-lite",
-          ];
       let response: any = null;
       let usedModel = "";
       let lastErr: any = null;
 
       for (const client of clients) {
         const normalizedContents = Array.isArray(contents) ? contents : [];
+        const candidateModels = client.vertexai
+          ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+          : hasCustomKey
+            ? ["gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"]
+            : ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"];
+
         for (const m of candidateModels) {
           if (client.vertexai && isGemini4Model(m)) continue;
           try {
@@ -224,11 +245,15 @@ async function startServer() {
             if (m.startsWith("gemini-2.5-flash") || m === "gemini-flash-latest") {
               config.thinkingConfig = { thinkingBudget: 0 };
             }
-            response = await client.models.generateContent({
-              model: m,
-              contents: client.vertexai ? [{ role: "user", parts: normalizedContents }] : normalizedContents,
-              config,
-            });
+            response = await withTimeout(
+              client.models.generateContent({
+                model: m,
+                contents: client.vertexai ? [{ role: "user", parts: normalizedContents }] : normalizedContents,
+                config,
+              }),
+              22000,
+              `Gemini analyze (${m})`
+            );
             if (response) {
               usedModel = m;
               break;
@@ -237,8 +262,8 @@ async function startServer() {
             lastErr = innerErr;
             const status = getHttpStatusFromError(innerErr);
             const msg = String(innerErr?.message || "").toLowerCase();
-            // Immediately propagate quota/rate-limit errors so the client rotates keys immediately
-            if (status === 429) {
+            // Immediately propagate quota/rate-limit/timeout errors so the client rotates keys immediately
+            if (status === 429 || status === 504) {
               throw innerErr;
             }
             // If key itself is rejected by this endpoint, jump directly to next endpoint instead of retrying all models
@@ -266,7 +291,7 @@ async function startServer() {
     } catch (error: any) {
       res
         .status(getHttpStatusFromError(error))
-        .json({ error: error?.message || "Gemini analysis failed" });
+        .json({ error: redactSecrets(error?.message || "Gemini analysis failed") });
     }
   });
 
@@ -302,34 +327,25 @@ async function startServer() {
 
       const hasCustomKey = Boolean(apiKey?.trim());
       const normalizedModel = normalizeRequestedModel(model);
-      const candidateModels = Array.from(
-        new Set(
-          (hasCustomKey
-            ? [
-                normalizedModel,
-                "gemini-2.5-flash",
-                "gemini-flash-latest",
-                "gemini-3.1-flash-lite",
-                "gemini-4-hydrogen",
-              ]
-            : [
-                normalizedModel,
-                "gemini-4-hydrogen",
-                "gemini-2.5-flash",
-                "gemini-flash-latest",
-                "gemini-3.1-flash-lite",
-              ]
-          ).filter(Boolean)
-        )
-      );
 
       let response: any = null;
       let usedModel = "";
       let lastErr: any = null;
 
       for (const client of clients) {
+        const candidateModels = Array.from(
+          new Set(
+            (client.vertexai
+              ? [normalizedModel, "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+              : hasCustomKey
+                ? [normalizedModel, "gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"]
+                : [normalizedModel, "gemini-4-hydrogen", "gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"]
+            ).filter(Boolean)
+          )
+        );
+
         for (const m of candidateModels) {
-          if (client.vertexai && isGemini4Model(m)) continue;
+          if (client.vertexai && (isGemini4Model(m) || m === "gemini-flash-latest")) continue;
           try {
             const config: Record<string, any> = {
               responseMimeType: "application/json",
@@ -343,13 +359,17 @@ async function startServer() {
               config.thinkingConfig = { thinkingBudget: 0 };
             }
 
-            response = await client.models.generateContent({
-              model: m,
-              contents: client.vertexai
-                ? [{ role: "user", parts: [{ text: systemPrompt }] }]
-                : systemPrompt,
-              config,
-            });
+            response = await withTimeout(
+              client.models.generateContent({
+                model: m,
+                contents: client.vertexai
+                  ? [{ role: "user", parts: [{ text: systemPrompt }] }]
+                  : systemPrompt,
+                config,
+              }),
+              32000,
+              `Gemini generate (${m})`
+            );
             if (response) {
               usedModel = m;
               break;
@@ -358,6 +378,10 @@ async function startServer() {
             lastErr = innerErr;
             const status = getHttpStatusFromError(innerErr);
             const msg = String(innerErr?.message || "").toLowerCase();
+            // Immediately propagate timeout so client rotates to next healthy key right away
+            if (status === 504) {
+              throw innerErr;
+            }
             // If a heavy/preview model hits per-model quota on a custom key, try lighter flash fallback before giving up on the key
             if (status === 429) {
               const isHeavyModel = m.includes("pro") || isGemini4Model(m);
@@ -389,7 +413,7 @@ async function startServer() {
     } catch (error: any) {
       res
         .status(getHttpStatusFromError(error))
-        .json({ error: error?.message || "Gemini generation failed" });
+        .json({ error: redactSecrets(error?.message || "Gemini generation failed") });
     }
   });
 

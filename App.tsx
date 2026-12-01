@@ -11,10 +11,11 @@ import {
   Layout, Fingerprint, Focus, Settings2, Download, MessageSquareCode, Send, AlertCircle, X, Cpu, Paintbrush,
   ChevronUp, Key, Lock, Unlock, Info, Settings, ToggleLeft, ToggleRight, Activity, Power, Video, Target, Lightbulb, Search, Shuffle, Image, Type, RefreshCw, ListX, PanelLeftClose, PanelLeftOpen, Upload,
   LayoutList, Columns2, UnfoldVertical, FoldVertical, SlidersHorizontal, LayoutGrid, Rows3,
-  CircleDot, Grid3X3, RotateCcw, FileUp, FileDown, Database, AlertTriangle, PackageCheck, ScanFace, UserCheck, Star
+  CircleDot, Grid3X3, RotateCcw, FileUp, FileDown, Database, AlertTriangle, PackageCheck, ScanFace, UserCheck, Star, FileText, Plus
 } from 'lucide-react';
-import { PromptOptions, GeneratedPrompt, PromptBatch, HistoricalPrompt, ApiKeyRecord } from './types';
-import { generateStockPrompts, testApiKey, analyzeReferenceAndSuggestSettings, formatApiErrorMessage, stripColorDescriptors, stripBiometricDescriptors } from './services/geminiService';
+import { PromptOptions, GeneratedPrompt, PromptBatch, HistoricalPrompt, ApiKeyRecord, PdfBriefIdea } from './types';
+import { generateStockPrompts, testApiKey, analyzeReferenceAndSuggestSettings, extractPdfBriefIdeas, formatApiErrorMessage, stripColorDescriptors, stripBiometricDescriptors } from './services/geminiService';
+import { extractContentFromPdfFile, type ExtractedPdfContent } from './services/pdfBriefService';
 import { QUICK_START_PRESETS } from './presets';
 import { onAuthStateChanged, signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
@@ -1211,13 +1212,12 @@ export default function App() {
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [unauthorizedDomainHost, setUnauthorizedDomainHost] = useState<string | null>(null);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
-  const [pendingLocalBatches, setPendingLocalBatches] = useState<PromptBatch[]>([]);
-  const [pendingLocalKeys, setPendingLocalKeys] = useState<ApiKeyRecord[]>([]);
-  const [isImportingLocalToCloud, setIsImportingLocalToCloud] = useState<boolean>(false);
+  const [isAutoMigratingLocal, setIsAutoMigratingLocal] = useState<boolean>(false);
   const authUserRef = useRef<FirebaseUser | null>(null);
   const isProfileReadyRef = useRef<boolean>(false);
   const isApplyingCloudSettingsRef = useRef<boolean>(false);
   const hasLoadedCloudSettingsRef = useRef<boolean>(false);
+  const pendingKeySavesRef = useRef<Map<string, Promise<void>>>(new Map());
   const batchesRef = useRef<PromptBatch[]>(batches);
   batchesRef.current = batches;
 
@@ -1520,10 +1520,34 @@ export default function App() {
   const [autoFillMode, setAutoFillMode] = useState<'image'|'text'>('text');
   const [referenceImage, setReferenceImage] = useState<File | null>(null);
   const [referenceImageUrl, setReferenceImageUrl] = useState<string | null>(null);
+  const [referencePdfFile, setReferencePdfFile] = useState<File | null>(null);
+  const [referencePdfContent, setReferencePdfContent] = useState<ExtractedPdfContent | null>(null);
+  const [pdfIdeas, setPdfIdeas] = useState<PdfBriefIdea[]>([]);
+  const [isExtractingPdfIdeas, setIsExtractingPdfIdeas] = useState(false);
+  const [selectedPdfIdeaId, setSelectedPdfIdeaId] = useState<string | null>(null);
+  const [activeAnalyzedPdfIdeaId, setActiveAnalyzedPdfIdeaId] = useState<string | null>(null);
+  const [processingPdfIdeaId, setProcessingPdfIdeaId] = useState<string | null>(null);
+  const [isDraggingRefFile, setIsDraggingRefFile] = useState(false);
+  const manualPdfIdeaPickRef = useRef<string | null>(null);
+  const activeAnalyzedPdfIdeaIdRef = useRef<string | null>(null);
+  activeAnalyzedPdfIdeaIdRef.current = activeAnalyzedPdfIdeaId;
+  const pdfSessionIdRef = useRef(0);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
 
+  const clearPdfBrief = useCallback(() => {
+    pdfSessionIdRef.current += 1;
+    setReferencePdfFile(null);
+    setReferencePdfContent(null);
+    setPdfIdeas([]);
+    setIsExtractingPdfIdeas(false);
+    setSelectedPdfIdeaId(null);
+    setActiveAnalyzedPdfIdeaId(null);
+    setProcessingPdfIdeaId(null);
+    manualPdfIdeaPickRef.current = null;
+  }, []);
+
   useEffect(() => {
-    const isMonitorOpen = isGenerating || isAnalyzing || apiTrackerState.visible;
+    const isMonitorOpen = isGenerating || isAnalyzing || isExtractingPdfIdeas || apiTrackerState.visible;
     if (!isMonitorOpen) {
       setTrackerElapsedMs(0);
       return;
@@ -1534,7 +1558,7 @@ export default function App() {
       setTrackerElapsedMs(Math.max(0, Date.now() - anchor));
     }, 100);
     return () => window.clearInterval(timerId);
-  }, [isGenerating, isAnalyzing, apiTrackerState.visible, apiTrackerState.startedAt]);
+  }, [isGenerating, isAnalyzing, isExtractingPdfIdeas, apiTrackerState.visible, apiTrackerState.startedAt]);
   const [lastUsedReference, setLastUsedReference] = useState<{
     mode: 'text' | 'image' | 'both' | null;
     value: string | null;
@@ -1612,6 +1636,7 @@ export default function App() {
         if (items[i].type.indexOf('image') !== -1) {
           const file = items[i].getAsFile();
           if (file) {
+            clearPdfBrief();
             setReferenceImage(file);
             setAutoFillMode('image');
             setErrorMessage(null);
@@ -1628,7 +1653,7 @@ export default function App() {
 
     window.addEventListener('paste', handlePaste as any);
     return () => window.removeEventListener('paste', handlePaste as any);
-  }, [isModalOpen, isVaultModalOpen, isResetConfirmOpen, isClearPromptsConfirmOpen, isClearApiConfirmOpen, addToast]);
+  }, [isModalOpen, isVaultModalOpen, isResetConfirmOpen, isClearPromptsConfirmOpen, isClearApiConfirmOpen, addToast, clearPdfBrief]);
 
   useEffect(() => {
     if (authReady && !authUser) {
@@ -1684,64 +1709,60 @@ export default function App() {
         isProfileReadyRef.current = false;
         hasLoadedCloudSettingsRef.current = false;
         setIsCloudSyncing(false);
-        setPendingLocalBatches([]);
-        setPendingLocalKeys([]);
+        setIsAutoMigratingLocal(false);
         return;
       }
 
-      // Capture unsynced local guest prompts & local API keys created before sign-in
-      const lastUid = safeLocalStorage.getItem('prompt_last_uid');
+      // Capture any unsynced local prompts & local API keys from browser storage so they auto-sync immediately on sign-in
       let guestBatches: PromptBatch[] = [];
       let guestKeys: ApiKeyRecord[] = [];
-      if (!lastUid) {
-        try {
-          const rawLocal = safeLocalStorage.getItem('prompt_session_history');
-          if (rawLocal) {
-            const parsed = JSON.parse(rawLocal);
-            if (Array.isArray(parsed)) {
-              guestBatches = parsed
-                .filter((b: any) => b && b.id && Array.isArray(b.prompts))
-                .map((b: any) => ({
-                  id: sanitizeFirestoreId(b.id),
-                  timestamp: typeof b.timestamp === 'number' ? b.timestamp : Date.now(),
-                  prompts: b.prompts
-                    .filter((p: any) => p && typeof p.text === 'string' && p.text.trim().length > 0)
-                    .map((p: any) => ({
-                      id: sanitizeFirestoreId(p.id),
-                      text: p.text.trim(),
-                      copied: Boolean(p.copied),
-                      isMasterClone: Boolean(p.isMasterClone),
-                    })),
-                }))
-                .filter((b: PromptBatch) => b.prompts.length > 0);
-            }
+      try {
+        const rawLocal = safeLocalStorage.getItem('prompt_session_history');
+        if (rawLocal) {
+          const parsed = JSON.parse(rawLocal);
+          if (Array.isArray(parsed)) {
+            guestBatches = parsed
+              .filter((b: any) => b && b.id && Array.isArray(b.prompts))
+              .map((b: any) => ({
+                id: sanitizeFirestoreId(b.id),
+                timestamp: typeof b.timestamp === 'number' ? b.timestamp : Date.now(),
+                prompts: b.prompts
+                  .filter((p: any) => p && typeof p.text === 'string' && p.text.trim().length > 0)
+                  .map((p: any) => ({
+                    id: sanitizeFirestoreId(p.id),
+                    text: p.text.trim(),
+                    copied: Boolean(p.copied),
+                    isMasterClone: Boolean(p.isMasterClone),
+                  })),
+              }))
+              .filter((b: PromptBatch) => b.prompts.length > 0);
           }
-        } catch {
-          guestBatches = [];
         }
+      } catch {
+        guestBatches = [];
+      }
 
-        try {
-          const rawLocalKeys = safeLocalStorage.getItem('user_api_keys');
-          if (rawLocalKeys) {
-            const parsedKeys = JSON.parse(rawLocalKeys);
-            if (Array.isArray(parsedKeys)) {
-              guestKeys = parsedKeys
-                .filter((k: any) => k && typeof k.key === 'string' && k.key.trim().length > 0)
-                .map((k: any) => ({
-                  id: sanitizeFirestoreId(k.id),
-                  provider:
-                    k.provider === 'groq' || k.provider === 'mistral' || k.provider === 'openrouter'
-                      ? k.provider
-                      : 'gemini',
-                  key: k.key.trim(),
-                  status: k.status === 'valid' || k.status === 'invalid' ? k.status : 'untested',
-                  addedAt: typeof k.addedAt === 'number' && Number.isFinite(k.addedAt) ? k.addedAt : Date.now(),
-                }));
-            }
+      try {
+        const rawLocalKeys = safeLocalStorage.getItem('user_api_keys');
+        if (rawLocalKeys) {
+          const parsedKeys = JSON.parse(rawLocalKeys);
+          if (Array.isArray(parsedKeys)) {
+            guestKeys = parsedKeys
+              .filter((k: any) => k && typeof k.key === 'string' && k.key.trim().length > 0)
+              .map((k: any) => ({
+                id: sanitizeFirestoreId(k.id),
+                provider:
+                  k.provider === 'groq' || k.provider === 'mistral' || k.provider === 'openrouter'
+                    ? k.provider
+                    : 'gemini',
+                key: k.key.trim(),
+                status: k.status === 'valid' || k.status === 'invalid' ? k.status : 'untested',
+                addedAt: typeof k.addedAt === 'number' && Number.isFinite(k.addedAt) ? k.addedAt : Date.now(),
+              }));
           }
-        } catch {
-          guestKeys = [];
         }
+      } catch {
+        guestKeys = [];
       }
 
       safeLocalStorage.setItem('prompt_last_uid', user.uid);
@@ -1759,6 +1780,18 @@ export default function App() {
         return;
       }
 
+      let activeAutoMigrations = 0;
+      const beginAutoMigration = () => {
+        activeAutoMigrations += 1;
+        if (!isCancelled) setIsAutoMigratingLocal(true);
+      };
+      const endAutoMigration = () => {
+        activeAutoMigrations = Math.max(0, activeAutoMigrations - 1);
+        if (!isCancelled && activeAutoMigrations === 0) {
+          setIsAutoMigratingLocal(false);
+        }
+      };
+
       unsubscribePrompts = subscribeUserPrompts(
         user.uid,
         (cloudBatches) => {
@@ -1767,15 +1800,34 @@ export default function App() {
           setIsCloudSyncing(false);
 
           if (guestBatches.length > 0) {
+            const batchesToCheck = guestBatches;
+            guestBatches = [];
             const existingIds = new Set(cloudBatches.flatMap((b) => b.prompts.map((p) => p.id)));
-            const remainingGuest = guestBatches
+            const remainingGuest = batchesToCheck
               .map((b) => ({
                 ...b,
                 prompts: b.prompts.filter((p) => !existingIds.has(p.id)),
               }))
               .filter((b) => b.prompts.length > 0);
-            setPendingLocalBatches(remainingGuest);
-            guestBatches = [];
+            const uploadCount = remainingGuest.reduce((sum, b) => sum + b.prompts.length, 0);
+            if (uploadCount > 0) {
+              beginAutoMigration();
+              savePromptBatchesToCloud(user.uid, remainingGuest)
+                .then(() => {
+                  safeLocalStorage.removeItem('prompt_session_history');
+                  if (!isCancelled) {
+                    addToast(`Auto-saved ${uploadCount} local prompt${uploadCount > 1 ? 's' : ''} to your account.`, 'success', 3500);
+                  }
+                })
+                .catch((err) => {
+                  if (!isCancelled) addToast(formatCloudError(err), 'error', 5000);
+                })
+                .finally(endAutoMigration);
+            } else {
+              safeLocalStorage.removeItem('prompt_session_history');
+            }
+          } else {
+            safeLocalStorage.removeItem('prompt_session_history');
           }
         },
         (err) => {
@@ -1808,11 +1860,39 @@ export default function App() {
           }
 
           if (guestKeys.length > 0) {
-            const existingCloudKeyStrings = new Set(cloudKeys.map((k) => k.key.trim()));
-            const remainingGuestKeys = guestKeys.filter((k) => !existingCloudKeyStrings.has(k.key.trim()));
-            setPendingLocalKeys(remainingGuestKeys);
+            const keysToCheck = guestKeys;
             guestKeys = [];
-            if (remainingGuestKeys.length === 0) {
+            const existingCloudKeyStrings = new Set(cloudKeys.map((k) => k.key.trim()));
+            const remainingGuestKeys = keysToCheck.filter((k) => !existingCloudKeyStrings.has(k.key.trim()));
+            if (remainingGuestKeys.length > 0) {
+              beginAutoMigration();
+              const savePromise = saveApiKeysToCloud(user.uid, remainingGuestKeys);
+              remainingGuestKeys.forEach((k) => pendingKeySavesRef.current.set(k.id, savePromise));
+              savePromise
+                .then(() => {
+                  // Wipe plaintext keys from localStorage immediately once encrypted & synced to cloud
+                  safeLocalStorage.removeItem('user_api_keys');
+                  safeLocalStorage.removeItem('user_gemini_api_key');
+                  if (!isCancelled) {
+                    addToast(
+                      `Auto-encrypted & saved ${remainingGuestKeys.length} API key${remainingGuestKeys.length > 1 ? 's' : ''} to your account.`,
+                      'success',
+                      3500
+                    );
+                  }
+                })
+                .catch((err) => {
+                  if (!isCancelled) addToast(formatCloudError(err), 'error', 5000);
+                })
+                .finally(() => {
+                  remainingGuestKeys.forEach((k) => {
+                    if (pendingKeySavesRef.current.get(k.id) === savePromise) {
+                      pendingKeySavesRef.current.delete(k.id);
+                    }
+                  });
+                  endAutoMigration();
+                });
+            } else {
               // All local keys are already encrypted in cloud — wipe plaintext from localStorage
               safeLocalStorage.removeItem('user_api_keys');
               safeLocalStorage.removeItem('user_gemini_api_key');
@@ -1933,7 +2013,7 @@ export default function App() {
       }).catch((err) => {
         addToast(formatCloudError(err), 'error', 4000);
       });
-    }, 700);
+    }, 400);
     return () => window.clearTimeout(timer);
   }, [
     authUser,
@@ -1993,8 +2073,8 @@ export default function App() {
       setBatches([]);
       setApiKeys([]);
       setActiveKeyId('');
-      setPendingLocalBatches([]);
-      setPendingLocalKeys([]);
+      setIsAutoMigratingLocal(false);
+      pendingKeySavesRef.current.clear();
       // Wipe sensitive data from browser localStorage so nothing lingers on shared devices
       safeLocalStorage.removeItem('prompt_session_history');
       safeLocalStorage.removeItem('user_api_keys');
@@ -2008,47 +2088,42 @@ export default function App() {
     }
   }, [addToast]);
 
-  const handleSavePendingLocalToCloud = useCallback(async () => {
-    const user = authUserRef.current;
-    if (!user || (pendingLocalBatches.length === 0 && pendingLocalKeys.length === 0)) return;
-    setIsImportingLocalToCloud(true);
-    try {
-      if (!isProfileReadyRef.current) {
-        await ensureUserProfile(user);
-        isProfileReadyRef.current = true;
-      }
-      const promptCount = pendingLocalBatches.reduce((sum, b) => sum + b.prompts.length, 0);
-      const keyCount = pendingLocalKeys.length;
-      if (pendingLocalBatches.length > 0) {
-        await savePromptBatchesToCloud(user.uid, pendingLocalBatches);
-      }
-      if (pendingLocalKeys.length > 0) {
-        await saveApiKeysToCloud(user.uid, pendingLocalKeys);
-      }
-      setPendingLocalBatches([]);
-      setPendingLocalKeys([]);
-      // Remove plaintext local copies immediately once encrypted & saved to cloud
-      safeLocalStorage.removeItem('prompt_session_history');
-      safeLocalStorage.removeItem('user_api_keys');
-      safeLocalStorage.removeItem('user_gemini_api_key');
-      const parts: string[] = [];
-      if (promptCount > 0) parts.push(`${promptCount} prompt${promptCount > 1 ? 's' : ''}`);
-      if (keyCount > 0) parts.push(`${keyCount} encrypted API key${keyCount > 1 ? 's' : ''}`);
-      addToast(`Securely saved ${parts.join(' & ')} to your account.`, 'success', 4000);
-    } catch (err) {
-      addToast(formatCloudError(err), 'error', 5000);
-    } finally {
-      setIsImportingLocalToCloud(false);
-    }
-  }, [pendingLocalBatches, pendingLocalKeys, addToast, formatCloudError]);
+  const persistApiKeysToCloud = useCallback(
+    (uid: string, keysToSave: ApiKeyRecord[]) => {
+      if (keysToSave.length === 0) return Promise.resolve();
+      const savePromise = saveApiKeysToCloud(uid, keysToSave);
+      keysToSave.forEach((k) => pendingKeySavesRef.current.set(k.id, savePromise));
+      return savePromise
+        .catch((err) => {
+          addToast(formatCloudError(err), 'error', 4500);
+        })
+        .finally(() => {
+          keysToSave.forEach((k) => {
+            if (pendingKeySavesRef.current.get(k.id) === savePromise) {
+              pendingKeySavesRef.current.delete(k.id);
+            }
+          });
+        });
+    },
+    [addToast, formatCloudError]
+  );
 
-  const handleDismissPendingLocal = useCallback(() => {
-    setPendingLocalBatches([]);
-    setPendingLocalKeys([]);
-    safeLocalStorage.removeItem('prompt_session_history');
-    safeLocalStorage.removeItem('user_api_keys');
-    safeLocalStorage.removeItem('user_gemini_api_key');
-  }, []);
+  const persistApiKeyStatusToCloud = useCallback(
+    async (uid: string, keyId: string, status: 'valid' | 'invalid' | 'untested') => {
+      const pendingSave = pendingKeySavesRef.current.get(keyId);
+      if (pendingSave) {
+        try {
+          await pendingSave;
+        } catch {
+          return;
+        }
+      }
+      if (!authUserRef.current || authUserRef.current.uid !== uid) return;
+      if (!apiKeysRef.current.some((k) => k.id === keyId)) return;
+      await updateApiKeyStatusInCloud(uid, keyId, status).catch(() => {});
+    },
+    []
+  );
 
   useEffect(() => {
     safeLocalStorage.setItem('theme_preference', isDarkMode ? 'dark' : 'light');
@@ -2109,9 +2184,7 @@ export default function App() {
     apiKeysRef.current = nextKeys;
     setApiKeys(nextKeys);
     if (authUserRef.current && isProfileReadyRef.current) {
-      saveApiKeysToCloud(authUserRef.current.uid, [newKey]).catch((err) => {
-        addToast(formatCloudError(err), 'error', 4500);
-      });
+      persistApiKeysToCloud(authUserRef.current.uid, [newKey]);
     }
     if (detectedProvider !== activeProviderTab) {
       setActiveProviderTab(detectedProvider);
@@ -2155,14 +2228,14 @@ export default function App() {
       rateLimitedKeysRef.current.delete(id);
       setApiKeys(prev => prev.map(k => k.id === id ? { ...k, status: 'valid', errorMessage: undefined } : k));
       if (authUserRef.current && isProfileReadyRef.current) {
-        updateApiKeyStatusInCloud(authUserRef.current.uid, id, 'valid').catch(() => {});
+        persistApiKeyStatusToCloud(authUserRef.current.uid, id, 'valid');
       }
       addToast(`API Key for ${PROVIDERS.find(p => p.id === keyRecord.provider)?.name || keyRecord.provider} verified successfully!`, 'success', 3000);
     } catch (error: any) {
       const errorMsg = error?.message || 'Verification failed';
       setApiKeys(prev => prev.map(k => k.id === id ? { ...k, status: 'invalid', errorMessage: errorMsg } : k));
       if (authUserRef.current && isProfileReadyRef.current) {
-        updateApiKeyStatusInCloud(authUserRef.current.uid, id, 'invalid').catch(() => {});
+        persistApiKeyStatusToCloud(authUserRef.current.uid, id, 'invalid');
       }
       addToast(`Test Failed: ${errorMsg}`, 'error', 6000);
     }
@@ -2215,7 +2288,7 @@ export default function App() {
     if (authUserRef.current && isProfileReadyRef.current) {
       const uid = authUserRef.current.uid;
       resultsMap.forEach((res, keyId) => {
-        updateApiKeyStatusInCloud(uid, keyId, res.status).catch(() => {});
+        persistApiKeyStatusToCloud(uid, keyId, res.status);
       });
     }
     setTestAllSummary({ valid: validCount, invalid: invalidCount, total: providerKeys.length });
@@ -2250,9 +2323,7 @@ export default function App() {
     apiKeysRef.current = mergedList;
     setApiKeys(mergedList);
     if (authUserRef.current && isProfileReadyRef.current) {
-      saveApiKeysToCloud(authUserRef.current.uid, actuallyNewKeys).catch((err) => {
-        addToast(formatCloudError(err), 'error', 4500);
-      });
+      persistApiKeysToCloud(authUserRef.current.uid, actuallyNewKeys);
     } else if (!authUserRef.current) {
       safeLocalStorage.setItem('user_api_keys', JSON.stringify(mergedList));
     }
@@ -2294,7 +2365,7 @@ export default function App() {
         if (authUserRef.current && isProfileReadyRef.current) {
           const uid = authUserRef.current.uid;
           resultsMap.forEach((res, keyId) => {
-            updateApiKeyStatusInCloud(uid, keyId, res.status).catch(() => {});
+            persistApiKeyStatusToCloud(uid, keyId, res.status);
           });
         }
         if (actuallyNewKeys.length > 1) {
@@ -2572,10 +2643,11 @@ export default function App() {
 
     const getInitialModelForKey = (rec: { id: string; key: string; provider: 'gemini'|'groq'|'mistral'|'openrouter' }, fallbackModel?: string) => {
       if (stage === 'analyzing') {
+        const isVisionStage = autoFillMode === 'image' && !!referenceImage;
         if (rec.provider === 'gemini') return rec.key ? 'gemini-2.5-flash' : 'gemini-4-hydrogen';
-        if (rec.provider === 'groq') return autoFillMode === 'image' ? 'meta-llama/llama-4-scout-17b-16e-instruct' : 'llama-3.3-70b-versatile';
-        if (rec.provider === 'mistral') return autoFillMode === 'image' ? 'pixtral-12b-2409' : 'mistral-small-latest';
-        return autoFillMode === 'image' ? 'google/gemma-3-27b-it:free' : 'meta-llama/llama-3.3-70b-instruct:free';
+        if (rec.provider === 'groq') return isVisionStage ? 'meta-llama/llama-4-scout-17b-16e-instruct' : 'llama-3.3-70b-versatile';
+        if (rec.provider === 'mistral') return isVisionStage ? 'pixtral-12b-2409' : 'mistral-small-latest';
+        return isVisionStage ? 'google/gemma-3-27b-it:free' : 'meta-llama/llama-3.3-70b-instruct:free';
       }
       if (fallbackModel) return fallbackModel;
       return effectiveModel;
@@ -2701,7 +2773,7 @@ export default function App() {
             apiKeysRef.current = nextKeys;
             setApiKeys(nextKeys);
             if (authUserRef.current && isProfileReadyRef.current) {
-              updateApiKeyStatusInCloud(authUserRef.current.uid, keyRecord.id, 'valid').catch(() => {});
+              persistApiKeyStatusToCloud(authUserRef.current.uid, keyRecord.id, 'valid');
             }
           }
 
@@ -2746,9 +2818,19 @@ export default function App() {
             errLower.includes('resource_exhausted') ||
             errLower.includes('rate limit');
 
+          const isTimeoutOrOverloadError =
+            errLower.includes('504') ||
+            errLower.includes('503') ||
+            errLower.includes('timed out') ||
+            errLower.includes('timeout') ||
+            errLower.includes('aborted') ||
+            errLower.includes('unavailable') ||
+            errLower.includes('overloaded');
+
           const isImmediateRotateError =
             isPermanentAuthError ||
             isRateLimitError ||
+            isTimeoutOrOverloadError ||
             errLower.includes('404') ||
             errLower.includes('not found') ||
             errLower.includes('decommissioned');
@@ -2761,7 +2843,9 @@ export default function App() {
                ? 'QUOTA/429'
                : isPermanentAuthError
                  ? 'INVALID KEY'
-                 : 'FAILED';
+                 : isTimeoutOrOverloadError
+                   ? (errLower.includes('504') || errLower.includes('timed out') || errLower.includes('timeout') ? 'TIMEOUT' : 'OVERLOADED')
+                   : 'FAILED';
              setApiTrackerState(prev => ({
                ...prev,
                failedKeys: prev.failedKeys.includes(keyRecord.id) ? prev.failedKeys : [...prev.failedKeys, keyRecord.id],
@@ -2774,6 +2858,9 @@ export default function App() {
              if (isRateLimitError) {
                // Cooldown rate-limited key for 60s so immediate next step/click skips it cleanly
                rateLimitedKeysRef.current.set(keyRecord.id, Date.now() + 60_000);
+             } else if (isTimeoutOrOverloadError) {
+               // Cooldown stalled/timed-out key for 45s so immediate next click uses a responsive standby key
+               rateLimitedKeysRef.current.set(keyRecord.id, Date.now() + 45_000);
              }
              // Mark permanently invalid user keys synchronously so they are deprioritized immediately
              if (keyRecord.id !== 'system' && isPermanentAuthError) {
@@ -2784,7 +2871,7 @@ export default function App() {
                apiKeysRef.current = nextKeys;
                setApiKeys(nextKeys);
                if (authUserRef.current && isProfileReadyRef.current) {
-                 updateApiKeyStatusInCloud(authUserRef.current.uid, keyRecord.id, 'invalid').catch(() => {});
+                 persistApiKeyStatusToCloud(authUserRef.current.uid, keyRecord.id, 'invalid');
                }
              }
           }
@@ -2840,19 +2927,167 @@ export default function App() {
     return 'Default / Auto';
   };
 
+  const handlePdfBriefUpload = async (file: File) => {
+    const sessionId = ++pdfSessionIdRef.current;
+    setReferenceImage(null);
+    setReferencePdfFile(file);
+    setReferencePdfContent(null);
+    setPdfIdeas([]);
+    setSelectedPdfIdeaId(null);
+    setActiveAnalyzedPdfIdeaId(null);
+    setProcessingPdfIdeaId(null);
+    manualPdfIdeaPickRef.current = null;
+    setErrorMessage(null);
+    setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
+    setIsExtractingPdfIdeas(true);
+
+    try {
+      const extracted = await extractContentFromPdfFile(file);
+      if (pdfSessionIdRef.current !== sessionId) return;
+      setReferencePdfContent(extracted);
+
+      const activeModelObj = OPTIONS.model.find(m => m.value === options.model);
+      const providerToUse = activeModelObj ? activeModelObj.provider as 'gemini'|'groq'|'mistral'|'openrouter' : 'gemini';
+
+      const ideas = await executeWithKeyRotation((keyRecord, _fallbackModel, onAttempt) => {
+        return extractPdfBriefIdeas(extracted, keyRecord.key, keyRecord.provider, [], 5, onAttempt);
+      }, providerToUse, false, 'analyzing');
+
+      if (pdfSessionIdRef.current !== sessionId) return;
+      setPdfIdeas(ideas);
+      addToast(`Extracted ${ideas.length} image ideas from "${file.name}".`, 'success', 3500);
+    } catch (err: any) {
+      if (pdfSessionIdRef.current !== sessionId) return;
+      console.warn('PDF brief upload failed:', err);
+      setErrorMessage(err?.message || 'Failed to read ideas from this PDF.');
+      addToast(err?.message || 'Failed to extract image ideas from PDF.', 'error', 5000);
+    } finally {
+      if (pdfSessionIdRef.current === sessionId) {
+        setIsExtractingPdfIdeas(false);
+        setApiTrackerState(prev => ({ ...prev, visible: false }));
+      }
+    }
+  };
+
+  const handleLoadMorePdfIdeas = async () => {
+    if (!referencePdfContent || isExtractingPdfIdeas || isAnalyzing || isGenerating) return;
+    const sessionId = pdfSessionIdRef.current;
+    setIsExtractingPdfIdeas(true);
+    setErrorMessage(null);
+    try {
+      const activeModelObj = OPTIONS.model.find(m => m.value === options.model);
+      const providerToUse = activeModelObj ? activeModelObj.provider as 'gemini'|'groq'|'mistral'|'openrouter' : 'gemini';
+      const existingTitles = pdfIdeas.map(i => i.title);
+
+      const moreIdeas = await executeWithKeyRotation((keyRecord, _fallbackModel, onAttempt) => {
+        return extractPdfBriefIdeas(referencePdfContent, keyRecord.key, keyRecord.provider, existingTitles, 5, onAttempt);
+      }, providerToUse, false, 'analyzing');
+
+      if (pdfSessionIdRef.current !== sessionId) return;
+      setPdfIdeas(prev => [...prev, ...moreIdeas]);
+      addToast(`Added ${moreIdeas.length} more fresh image ideas from PDF.`, 'success', 3000);
+    } catch (err: any) {
+      if (pdfSessionIdRef.current !== sessionId) return;
+      console.warn('Load more PDF ideas failed:', err);
+      addToast(err?.message || 'Could not extract additional ideas from PDF.', 'error', 4500);
+    } finally {
+      if (pdfSessionIdRef.current === sessionId) {
+        setIsExtractingPdfIdeas(false);
+        setApiTrackerState(prev => ({ ...prev, visible: false }));
+      }
+    }
+  };
+
+  const handleRemovePdfIdea = (ideaId: string) => {
+    setPdfIdeas(prev => prev.filter(i => i.id !== ideaId));
+    if (selectedPdfIdeaId === ideaId) setSelectedPdfIdeaId(null);
+    if (activeAnalyzedPdfIdeaId === ideaId) setActiveAnalyzedPdfIdeaId(null);
+    if (manualPdfIdeaPickRef.current === ideaId) manualPdfIdeaPickRef.current = null;
+  };
+
+  const handleReferenceFileSelected = (file: File | null) => {
+    if (!file) return;
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      handlePdfBriefUpload(file);
+      return;
+    }
+    if (!file.type.startsWith('image/')) {
+      addToast('Please upload a JPG, PNG image or a Briefing PDF file.', 'warning', 3500);
+      return;
+    }
+    clearPdfBrief();
+    setReferenceImage(file);
+    setErrorMessage(null);
+  };
+
+  const resolveNextPdfIdea = (): PdfBriefIdea | null => {
+    if (pdfIdeas.length === 0) return null;
+    if (manualPdfIdeaPickRef.current) {
+      const picked = pdfIdeas.find(i => i.id === manualPdfIdeaPickRef.current);
+      if (picked) return picked;
+    }
+    const nextPending = pdfIdeas.find(i => i.status === 'pending');
+    if (nextPending) return nextPending;
+    if (activeAnalyzedPdfIdeaId) {
+      const activeYellow = pdfIdeas.find(i => i.id === activeAnalyzedPdfIdeaId && i.status === 'analyzed');
+      if (activeYellow) return activeYellow;
+    }
+    const nextAnalyzed = pdfIdeas.find(i => i.status === 'analyzed');
+    if (nextAnalyzed) return nextAnalyzed;
+    return null;
+  };
+
   const handleAutoFill = async () => {
+    const isPdfBriefActive = autoFillMode === 'image' && !!referencePdfFile;
+    const pdfSessionAtStart = pdfSessionIdRef.current;
+    let targetPdfIdea: PdfBriefIdea | null = null;
+
+    if (isPdfBriefActive) {
+      if (pdfIdeas.length === 0) {
+        if (referencePdfFile) await handlePdfBriefUpload(referencePdfFile);
+        return;
+      }
+      const hadManualPick = !!manualPdfIdeaPickRef.current;
+      targetPdfIdea = resolveNextPdfIdea();
+      if (!targetPdfIdea) {
+        await handleLoadMorePdfIdeas();
+        return;
+      }
+      // If all Red ideas are done and the active Yellow idea's settings are already loaded in manual mode, generate directly!
+      if (!autoRunMode && !hadManualPick && targetPdfIdea.status === 'analyzed' && targetPdfIdea.id === activeAnalyzedPdfIdeaId) {
+        await handleGenerate(options, {
+          mode: 'text',
+          file: null,
+          text: options.smartRefinementText.trim() || targetPdfIdea.srDescription,
+          pdfIdeaId: targetPdfIdea.id
+        });
+        return;
+      }
+      manualPdfIdeaPickRef.current = null;
+      setSelectedPdfIdeaId(targetPdfIdea.id);
+      setProcessingPdfIdeaId(targetPdfIdea.id);
+    }
+
     setIsAnalyzing(true);
     setErrorMessage(null);
     setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
     const runMode = autoFillMode;
-    const runFile = runMode === 'image' ? referenceImage : null;
-    const runText = runMode === 'text' ? (options.smartRefinementText.trim() || null) : null;
+    const runFile = runMode === 'image' && !isPdfBriefActive ? referenceImage : null;
+    const runText = targetPdfIdea
+      ? targetPdfIdea.srDescription
+      : (runMode === 'text' ? (options.smartRefinementText.trim() || null) : null);
     let generatedInAutoRun = false;
     try {
       const basePreset = options;
 
       let input: any;
-      if (autoFillMode === 'image' && referenceImage) {
+      if (targetPdfIdea) {
+        input = {
+          type: 'text' as const,
+          description: `${targetPdfIdea.srDescription} (Target medium: ${targetPdfIdea.mediumHint}; keyword: ${targetPdfIdea.keyword})`
+        };
+      } else if (autoFillMode === 'image' && referenceImage) {
         const imageResult = await fileToBase64(referenceImage);
         input = { type: 'image' as const, data: imageResult.data, mimeType: imageResult.mimeType };
       } else {
@@ -2940,7 +3175,9 @@ export default function App() {
           const presetVal = (basePreset as any)[k];
           const isFieldLocked = !!basePreset.lockedFields?.[k];
           const pool = (lockedPools[k] || []).filter((v: string) => v && v !== 'Default / Auto');
-          const isManuallyChosen = !isFieldLocked && !!presetVal && presetVal !== 'Default / Auto' && !autoFilledFields?.[k];
+          // For PDF Brief ideas, every idea in the queue can be a completely different category (Photo / 3D / Pattern / Background),
+          // so ONLY explicitly locked fields stay fixed while all unlocked fields dynamically update to match the active PDF idea.
+          const isManuallyChosen = !targetPdfIdea && !isFieldLocked && !!presetVal && presetVal !== 'Default / Auto' && !autoFilledFields?.[k];
 
           if (isExplicitlyUserOff) {
             newSettings[k] = presetVal ?? 'Default / Auto';
@@ -2951,8 +3188,8 @@ export default function App() {
           }
 
           if (isFieldLocked) {
-            // Protect non-human images (food, bird, product, abstract wallpaper) from being overwritten by a human subject lock
-            if (input.type === 'image' && k === 'subject' && aiDetectedNonHuman && !presetSubjectIsNonHuman) {
+            // Protect non-human images & non-human PDF brief ideas (food, bird, product, abstract wallpaper, pattern) from being overwritten by a human subject lock
+            if ((input.type === 'image' || !!targetPdfIdea) && k === 'subject' && aiDetectedNonHuman && !presetSubjectIsNonHuman) {
               nextActiveFields[k] = true;
               runLockedFields.subject = false;
               delete runLockedPools.subject;
@@ -2973,8 +3210,8 @@ export default function App() {
           }
 
           if (isManuallyChosen) {
-            // Same non-human image guard so a human subject dropdown never turns a food/bird/abstract photo into a person
-            if (input.type === 'image' && k === 'subject' && aiDetectedNonHuman && !presetSubjectIsNonHuman) {
+            // Same non-human guard so a human subject dropdown never turns a food/bird/abstract/pattern image or PDF idea into a person
+            if ((input.type === 'image' || !!targetPdfIdea) && k === 'subject' && aiDetectedNonHuman && !presetSubjectIsNonHuman) {
               nextActiveFields[k] = true;
               return;
             }
@@ -2995,7 +3232,7 @@ export default function App() {
             nextActiveFields[k] = false;
             return;
           }
-          if (input.type === 'image' && k === 'subject' && aiDetectedNonHuman && !presetSubjectIsNonHuman) {
+          if ((input.type === 'image' || !!targetPdfIdea) && k === 'subject' && aiDetectedNonHuman && !presetSubjectIsNonHuman) {
             nextActiveFields[k] = true;
             runLockedFields.subject = false;
             delete runLockedPools.subject;
@@ -3064,7 +3301,9 @@ export default function App() {
         }
       }
       
-      let cleanSrText = input.type === 'text' ? options.smartRefinementText : (result.smartRefinement || options.smartRefinementText);
+      let cleanSrText = targetPdfIdea
+        ? (result.smartRefinement || targetPdfIdea.srDescription)
+        : (input.type === 'text' ? options.smartRefinementText : (result.smartRefinement || options.smartRefinementText));
       const isProdActive = !!options.productPreservation && (options.preservationType || 'product') === 'product';
       const isHumanActive = !!options.productPreservation && options.preservationType === 'human';
       if (isProdActive && cleanSrText) {
@@ -3090,7 +3329,7 @@ export default function App() {
         nextActiveFields.ageRange = false;
       }
 
-      if (input.type === 'image') {
+      if (input.type === 'image' || !!targetPdfIdea) {
         ['conceptFocus', 'targetMarket', 'authenticity', 'qualityCamera'].forEach(metaField => {
           if (!runLockedFields[metaField] && !preservedManualFields.has(metaField)) {
             newSettings[metaField] = 'Default / Auto';
@@ -3098,6 +3337,19 @@ export default function App() {
           }
         });
       }
+
+      // Keep unlocked 'Default / Auto' fields toggled OFF so the sidebar only highlights fields with concrete configured values
+      configurableFieldKeys.forEach(k => {
+        if (
+          k !== 'subject' &&
+          k !== 'imageMedium' &&
+          !runLockedFields[k] &&
+          !preservedManualFields.has(k) &&
+          (!newSettings[k] || newSettings[k] === 'Default / Auto')
+        ) {
+          nextActiveFields[k] = false;
+        }
+      });
 
       // Deterministic Context-Aware Auto-Off: turn active toggle OFF ONLY when genuinely incompatible with the detected context
       const resolvedOptions: PromptOptions = {
@@ -3148,21 +3400,39 @@ export default function App() {
         lockedPools: JSON.parse(JSON.stringify(basePreset.lockedPools || {}))
       };
 
+      // Transition PDF Brief idea: Red (pending) -> Yellow (analyzed)
+      const isSamePdfSession = !targetPdfIdea || pdfSessionIdRef.current === pdfSessionAtStart;
+      if (targetPdfIdea && isSamePdfSession) {
+        const analyzedId = targetPdfIdea.id;
+        setPdfIdeas(prev => prev.map(item =>
+          item.id === analyzedId ? { ...item, status: 'analyzed' } : item
+        ));
+        setActiveAnalyzedPdfIdeaId(analyzedId);
+      }
+
       if (autoRunMode) {
         // Live-update all visible settings immediately so the user can inspect every change as prompts generate
         setOptions(uiOptions);
         setIsAnalyzing(false);
         generatedInAutoRun = true;
-        await handleGenerate(newOptions, { mode: runMode, file: runFile, text: (cleanSrText || '').trim() || runText });
+        await handleGenerate(newOptions, {
+          mode: targetPdfIdea ? 'text' : runMode,
+          file: runFile,
+          text: (cleanSrText || '').trim() || runText,
+          pdfIdeaId: (targetPdfIdea && isSamePdfSession) ? targetPdfIdea.id : null
+        });
       } else {
         setOptions(uiOptions);
         setLastUsedReference({
-          mode: runMode === 'image' ? 'both' : 'text',
+          mode: runMode === 'image' && !targetPdfIdea ? 'both' : 'text',
           value: (cleanSrText || '').trim() || runText,
           file: runFile,
           status: 'success'
         });
-        if (runMode === 'image') {
+        if (targetPdfIdea && isSamePdfSession) {
+          // Stay on the Image/PDF tab so the user sees the idea turn Yellow in the queue
+          addToast(`Idea "${targetPdfIdea.title}" analyzed (Yellow). Click Run Architect to generate prompts.`, 'success', 3500);
+        } else if (runMode === 'image' && !targetPdfIdea) {
           setAutoFillMode('text');
           addToast("Image analyzed and settings auto-filled successfully.", "success");
         } else {
@@ -3179,15 +3449,17 @@ export default function App() {
         status: 'error'
       });
     } finally {
+      setProcessingPdfIdeaId(null);
       if (!generatedInAutoRun) {
         setIsAnalyzing(false);
+        setApiTrackerState(prev => ({ ...prev, visible: false }));
       }
     }
   };
 
   const handleGenerate = useCallback(async (
     overrideOptions?: PromptOptions,
-    refMeta?: { mode: 'image' | 'text'; file: File | null; text: string | null }
+    refMeta?: { mode: 'image' | 'text'; file: File | null; text: string | null; pdfIdeaId?: string | null }
   ) => {
     const activeOpts: PromptOptions = (overrideOptions && typeof overrideOptions === 'object' && 'subject' in overrideOptions)
       ? overrideOptions
@@ -3264,6 +3536,20 @@ export default function App() {
           file: effectiveRefFile,
           status: 'success'
         });
+      }
+
+      // Transition active PDF Brief idea: Yellow (analyzed) -> Green (generated)
+      const completedPdfIdeaId = refMeta?.pdfIdeaId
+        ?? (activeOpts.activeFields?.smartRefinement && !activeOpts.isFromImageReference
+          ? activeAnalyzedPdfIdeaIdRef.current
+          : null);
+      if (completedPdfIdeaId) {
+        setPdfIdeas(prev => prev.map(item =>
+          item.id === completedPdfIdeaId ? { ...item, status: 'generated' } : item
+        ));
+        if (activeAnalyzedPdfIdeaIdRef.current === completedPdfIdeaId) {
+          setActiveAnalyzedPdfIdeaId(null);
+        }
       }
     } catch (error: any) {
       console.warn('Generation failed:', error);
@@ -4000,7 +4286,7 @@ export default function App() {
                   <>
                     <div className="flex bg-black/[0.04] dark:bg-white/[0.05] border border-black/[0.04] dark:border-white/[0.06] rounded-xl p-1 gap-1 mb-4 shadow-[inset_0_1px_2px_rgba(0,0,0,0.02)]">
                       <button onClick={() => setAutoFillMode('image')} className={`flex-1 py-1.5 text-[11px] font-semibold rounded-lg transition-all flex items-center justify-center gap-1.5 ${autoFillMode === 'image' ? 'bg-white dark:bg-white/[0.15] shadow-sm text-slate-900 dark:text-white border border-white/80 dark:border-white/10' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'}`}>
-                        <Image size={12} /> Image
+                        {referencePdfFile ? <FileText size={12} /> : <Image size={12} />} Image / PDF
                       </button>
                       <button onClick={() => setAutoFillMode('text')} className={`flex-1 py-1.5 text-[11px] font-semibold rounded-lg transition-all flex items-center justify-center gap-1.5 ${autoFillMode === 'text' ? 'bg-white dark:bg-white/[0.15] shadow-sm text-slate-900 dark:text-white border border-white/80 dark:border-white/10' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'}`}>
                         <Type size={12} /> Text
@@ -4008,49 +4294,246 @@ export default function App() {
                     </div>
 
                     {autoFillMode === 'image' ? (
-                      <div className="relative border-2 border-dashed border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden text-center hover:bg-white/40 dark:hover:bg-white/[0.02] transition-colors flex items-center justify-center min-h-[8.5rem]">
-                        <input type="file" accept="image/jpeg, image/png" onChange={(e) => { const f = e.target.files?.[0] || null; if (f) { setReferenceImage(f); setErrorMessage(null); } e.target.value = ''; }} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-30" />
-                        {referenceImage && referenceImageUrl ? (
-                          <div className="absolute inset-0 w-full h-full flex items-center justify-center bg-slate-900/5 dark:bg-slate-900/50">
-                            <img src={referenceImageUrl} alt="Preview Background" className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm pointer-events-none" />
-                            <img src={referenceImageUrl} alt="Preview" className="relative z-10 w-full h-full object-contain pointer-events-none" />
-                            
-                            {/* Scanning Animation */}
-                            {isAnalyzing && (
-                              <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
-                                <div className="w-full h-0.5 bg-blue-500 shadow-[0_0_20px_4px_rgba(59,130,246,0.8)] absolute animate-[scan_1.5s_ease-in-out_infinite]" />
+                      referencePdfFile ? (
+                        /* PDF Briefing Queue Card (Red -> Yellow -> Green) */
+                        <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.1] bg-white/75 dark:bg-white/[0.03] backdrop-blur-md overflow-hidden shadow-xs">
+                          {/* Compact PDF Header */}
+                          <div className="px-3 py-2 border-b border-black/[0.05] dark:border-white/[0.07] bg-black/[0.02] dark:bg-white/[0.02] flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="w-6 h-6 rounded-lg bg-red-500/12 border border-red-500/25 text-red-500 flex items-center justify-center shrink-0">
+                                <FileText size={12} />
                               </div>
-                            )}
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-bold text-slate-800 dark:text-slate-100 truncate" title={referencePdfFile.name}>
+                                  {referencePdfFile.name}
+                                </p>
+                                {(() => {
+                                  const redCount = pdfIdeas.filter(i => i.status === 'pending').length;
+                                  const yellowCount = pdfIdeas.filter(i => i.status === 'analyzed').length;
+                                  const greenCount = pdfIdeas.filter(i => i.status === 'generated').length;
+                                  return (
+                                    <div className="flex items-center gap-2 text-[9.5px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+                                      <span className="inline-flex items-center gap-1" title="Pending">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
+                                        {redCount}
+                                      </span>
+                                      <span className="inline-flex items-center gap-1" title="Analyzed (Settings Ready)">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                                        {yellowCount}
+                                      </span>
+                                      <span className="inline-flex items-center gap-1" title="Prompt Generated">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                                        {greenCount}
+                                      </span>
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={handleLoadMorePdfIdeas}
+                                disabled={isExtractingPdfIdeas || isAnalyzing || isGenerating || !referencePdfContent}
+                                className="px-2 py-1 rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/25 text-[9.5px] font-bold flex items-center gap-0.5 transition-colors disabled:opacity-40 cursor-pointer"
+                                title="Extract 5 more fresh image ideas from this PDF"
+                              >
+                                <Plus size={10} />
+                                <span>5</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  clearPdfBrief();
+                                  setErrorMessage(null);
+                                  setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
+                                }}
+                                className="p-1 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                                title="Remove PDF"
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          </div>
 
-                            {/* Remove Image Action */}
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setReferenceImage(null);
-                                setErrorMessage(null);
-                                setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
-                              }}
-                              className="absolute top-2 right-2 z-40 p-1.5 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md transition-colors shadow-md"
-                              title="Remove image"
-                            >
-                              <X size={13} />
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="text-[11px] font-medium text-slate-500 flex flex-col items-center gap-1 p-6 relative z-10">
-                            <Image size={18} className="text-slate-400 mb-1" />
-                            <span>Drop, click, or paste (Ctrl+V) image anywhere</span>
-                            <span className="text-[9px] text-slate-400">JPG, PNG up to 10MB</span>
-                          </div>
-                        )}
-                      </div>
+                          {/* Queue List */}
+                          {isExtractingPdfIdeas && pdfIdeas.length === 0 ? (
+                            <div className="p-5 flex flex-col items-center justify-center gap-2 text-center">
+                              <Loader2 size={18} className="animate-spin text-blue-500" />
+                              <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                Extracting 5 image ideas from PDF...
+                              </p>
+                              <p className="text-[9.5px] text-slate-400">
+                                Filtering Photo, 3D, Background &amp; Pattern concepts only
+                              </p>
+                            </div>
+                          ) : pdfIdeas.length === 0 ? (
+                            <div className="p-4 text-center space-y-2">
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                No image ideas loaded yet.
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => handlePdfBriefUpload(referencePdfFile)}
+                                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-bold uppercase tracking-wider cursor-pointer"
+                              >
+                                Retry Extraction
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="p-2 space-y-1.5 max-h-56 overflow-y-auto custom-scrollbar">
+                              {pdfIdeas.map((idea, idx) => {
+                                const isProcessing = processingPdfIdeaId === idea.id;
+                                const isPicked = selectedPdfIdeaId === idea.id;
+                                const statusDotClass =
+                                  idea.status === 'generated'
+                                    ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)]'
+                                    : idea.status === 'analyzed'
+                                      ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.7)]'
+                                      : 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.6)]';
+                                const rowBorderClass =
+                                  isPicked
+                                    ? idea.status === 'generated'
+                                      ? 'border-emerald-500/45 bg-emerald-500/[0.08]'
+                                      : idea.status === 'analyzed'
+                                        ? 'border-amber-400/55 bg-amber-400/[0.09]'
+                                        : 'border-blue-500/50 bg-blue-500/[0.08]'
+                                    : idea.status === 'generated'
+                                      ? 'border-emerald-500/20 bg-emerald-500/[0.03] hover:bg-emerald-500/[0.07]'
+                                      : idea.status === 'analyzed'
+                                        ? 'border-amber-400/30 bg-amber-400/[0.05] hover:bg-amber-400/[0.09]'
+                                        : 'border-red-500/20 bg-red-500/[0.03] hover:bg-red-500/[0.07]';
+                                const mediumShort =
+                                  idea.mediumHint === '3D & CGI'
+                                    ? '3D'
+                                    : idea.mediumHint === 'Art & Illustration'
+                                      ? 'Art'
+                                      : 'Photo';
+
+                                return (
+                                  <div
+                                    key={idea.id}
+                                    onClick={() => {
+                                      manualPdfIdeaPickRef.current = idea.id;
+                                      setSelectedPdfIdeaId(idea.id);
+                                    }}
+                                    title={idea.srDescription}
+                                    className={`group flex items-start gap-2 px-2.5 py-2 rounded-xl border transition-all cursor-pointer ${rowBorderClass}`}
+                                  >
+                                    <div className="pt-1 shrink-0">
+                                      {isProcessing ? (
+                                        <Loader2 size={10} className="animate-spin text-amber-400" />
+                                      ) : (
+                                        <span className={`block w-2 h-2 rounded-full ${statusDotClass}`} />
+                                      )}
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <div className="flex items-center justify-between gap-1.5">
+                                        <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100 truncate">
+                                          {idx + 1}. {idea.title}
+                                        </span>
+                                        <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08] text-slate-500 dark:text-slate-300 shrink-0">
+                                          {mediumShort}
+                                        </span>
+                                      </div>
+                                      <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                        {idea.keyword}
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleRemovePdfIdea(idea.id);
+                                      }}
+                                      className="p-0.5 rounded-md text-slate-400 opacity-60 group-hover:opacity-100 hover:text-red-500 hover:bg-red-500/10 transition-all shrink-0 cursor-pointer"
+                                      title="Remove this idea"
+                                    >
+                                      <X size={11} />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                              {isExtractingPdfIdeas && (
+                                <div className="py-2 flex items-center justify-center gap-1.5 text-[10px] font-semibold text-blue-500">
+                                  <Loader2 size={11} className="animate-spin" />
+                                  <span>Adding 5 more fresh ideas...</span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            setIsDraggingRefFile(true);
+                          }}
+                          onDragLeave={() => setIsDraggingRefFile(false)}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setIsDraggingRefFile(false);
+                            const f = e.dataTransfer?.files?.[0] || null;
+                            handleReferenceFileSelected(f);
+                          }}
+                          className={`relative border-2 border-dashed rounded-2xl overflow-hidden text-center transition-colors flex items-center justify-center min-h-[8.5rem] ${
+                            isDraggingRefFile
+                              ? 'border-blue-500 bg-blue-500/10'
+                              : 'border-slate-200 dark:border-slate-700 hover:bg-white/40 dark:hover:bg-white/[0.02]'
+                          }`}
+                        >
+                          <input
+                            type="file"
+                            accept="image/jpeg, image/png, application/pdf"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0] || null;
+                              handleReferenceFileSelected(f);
+                              e.target.value = '';
+                            }}
+                            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-30"
+                          />
+                          {referenceImage && referenceImageUrl ? (
+                            <div className="absolute inset-0 w-full h-full flex items-center justify-center bg-slate-900/5 dark:bg-slate-900/50">
+                              <img src={referenceImageUrl} alt="Preview Background" className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm pointer-events-none" />
+                              <img src={referenceImageUrl} alt="Preview" className="relative z-10 w-full h-full object-contain pointer-events-none" />
+                              
+                              {/* Scanning Animation */}
+                              {isAnalyzing && (
+                                <div className="absolute inset-0 z-20 pointer-events-none overflow-hidden">
+                                  <div className="w-full h-0.5 bg-blue-500 shadow-[0_0_20px_4px_rgba(59,130,246,0.8)] absolute animate-[scan_1.5s_ease-in-out_infinite]" />
+                                </div>
+                              )}
+
+                              {/* Remove Image Action */}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReferenceImage(null);
+                                  setErrorMessage(null);
+                                  setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
+                                }}
+                                className="absolute top-2 right-2 z-40 p-1.5 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md transition-colors shadow-md"
+                                title="Remove image"
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="text-[11px] font-medium text-slate-500 flex flex-col items-center gap-1 p-6 relative z-10">
+                              <Image size={18} className="text-slate-400 mb-1" />
+                              <span>Drop, click, or paste (Ctrl+V) image / PDF</span>
+                              <span className="text-[9px] text-slate-400">JPG, PNG, or Briefing PDF up to 10MB</span>
+                            </div>
+                          )}
+                        </div>
+                      )
                     ) : (
                       <div className="space-y-1">
                         <div className="relative">
                           <textarea 
                             value={options.smartRefinementText} 
-                            onChange={(e) => { setOptions({...options, smartRefinementText: e.target.value, isFromImageReference: false}); setErrorMessage(null); }} 
+                            onChange={(e) => { setOptions({...options, smartRefinementText: e.target.value, isFromImageReference: false}); setActiveAnalyzedPdfIdeaId(null); setErrorMessage(null); }} 
                             placeholder="Describe your concept (e.g. 'a moody cinematic shot of a businessman in rain')..." 
                             className="w-full h-24 bg-white/70 dark:bg-white/[0.04] backdrop-blur-md border border-white/80 dark:border-white/[0.08] shadow-[inset_0_1px_2px_rgba(0,0,0,0.03)] rounded-2xl pl-3.5 pr-9 py-2.5 text-[12px] leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-blue-500/20 transition-all resize-none custom-scrollbar" 
                           />
@@ -4059,6 +4542,7 @@ export default function App() {
                               type="button"
                               onClick={() => {
                                 setOptions(prev => ({...prev, smartRefinementText: ''}));
+                                setActiveAnalyzedPdfIdeaId(null);
                                 setErrorMessage(null);
                                 setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
                               }}
@@ -4082,6 +4566,7 @@ export default function App() {
                               type="button"
                               onClick={() => {
                                 setOptions(prev => ({ ...prev, smartRefinementText: '' }));
+                                setActiveAnalyzedPdfIdeaId(null);
                                 setErrorMessage(null);
                                 setLastUsedReference({ mode: null, value: null, file: null, status: 'idle' });
                               }}
@@ -4096,13 +4581,27 @@ export default function App() {
 
                     {(() => {
                       const trimmedSrText = options.smartRefinementText.trim();
-                      const hasSrContent = autoFillMode === 'image' ? !!referenceImage : !!trimmedSrText;
+                      const isPdfModeActive = autoFillMode === 'image' && !!referencePdfFile;
+                      const nextPdfIdea = isPdfModeActive ? resolveNextPdfIdea() : null;
+                      const nextPdfIdeaNumber = nextPdfIdea ? pdfIdeas.findIndex(i => i.id === nextPdfIdea.id) + 1 : 0;
+                      const allPdfIdeasDone = isPdfModeActive && pdfIdeas.length > 0 && pdfIdeas.every(i => i.status === 'generated');
+                      const isReadyToGenerateYellow =
+                        isPdfModeActive &&
+                        !autoRunMode &&
+                        !manualPdfIdeaPickRef.current &&
+                        !!nextPdfIdea &&
+                        nextPdfIdea.status === 'analyzed' &&
+                        nextPdfIdea.id === activeAnalyzedPdfIdeaId;
+                      const hasSrContent = autoFillMode === 'image'
+                        ? (!!referenceImage || (!!referencePdfFile && pdfIdeas.length > 0))
+                        : !!trimmedSrText;
                       const isSameRef =
+                        !isPdfModeActive &&
                         hasSrContent &&
                         (autoFillMode === 'image'
                           ? (lastUsedReference.mode === 'image' || lastUsedReference.mode === 'both') && lastUsedReference.file === referenceImage
                           : (lastUsedReference.mode === 'text' || lastUsedReference.mode === 'both') && lastUsedReference.value === (trimmedSrText || null));
-                      const isBusy = isAnalyzing || isGenerating;
+                      const isBusy = isAnalyzing || isGenerating || isExtractingPdfIdeas;
                       const isSrUsed = !isBusy && isSameRef && lastUsedReference.status === 'success';
                       const isSrFailed = !isBusy && isSameRef && lastUsedReference.status === 'error';
                       
@@ -4143,34 +4642,46 @@ export default function App() {
                                 ? 'bg-slate-200/70 dark:bg-white/[0.05] text-slate-400 dark:text-slate-500 border-transparent' 
                                 : isSrFailed
                                   ? 'bg-red-500/15 hover:bg-red-500/25 text-red-700 dark:text-red-300 border-red-500/40'
-                                  : isSrUsed 
-                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border-emerald-500/35' 
-                                    : 'bg-blue-600 hover:bg-blue-500 text-white border-blue-500/40 shadow-xs'
+                                  : isSrUsed || allPdfIdeasDone
+                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                                    : isReadyToGenerateYellow
+                                      ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 dark:text-amber-200 border-amber-500/45 shadow-xs'
+                                      : 'bg-blue-600 hover:bg-blue-500 text-white border-blue-500/40 shadow-xs'
                             }`}
                           >
                             {isBusy ? (
                               <Loader2 size={13} className="animate-spin shrink-0" />
                             ) : isSrFailed ? (
                               <AlertCircle size={13} className="shrink-0" strokeWidth={2.3} />
-                            ) : isSrUsed ? (
+                            ) : isSrUsed || allPdfIdeasDone ? (
                               <Check size={13} className="shrink-0" strokeWidth={2.5} />
-                            ) : autoRunMode ? (
+                            ) : autoRunMode || isReadyToGenerateYellow ? (
                               <Zap size={13} className="shrink-0" />
                             ) : (
                               <Sparkles size={13} className="shrink-0" />
                             )}
                             <span className="truncate">
-                              {isAnalyzing 
-                                ? 'Analyzing...' 
-                                : isGenerating && autoRunMode
-                                  ? 'Generating...'
-                                  : isSrFailed
-                                    ? 'Failed • Retry'
-                                    : isSrUsed
-                                      ? (autoRunMode ? 'Generated • Run Again' : 'Applied • Re-analyze')
-                                      : autoRunMode
-                                        ? 'Analyze & Generate'
-                                        : (autoFillMode === 'image' ? 'Auto-Fill from Image' : 'Auto-Fill Settings')}
+                              {isExtractingPdfIdeas
+                                ? 'Reading PDF Brief...'
+                                : isAnalyzing 
+                                  ? 'Analyzing...' 
+                                  : isGenerating && (autoRunMode || isPdfModeActive)
+                                    ? 'Generating...'
+                                    : isPdfModeActive
+                                      ? allPdfIdeasDone
+                                        ? 'All Done • +5 More Ideas'
+                                        : autoRunMode
+                                          ? `Analyze & Generate (#${nextPdfIdeaNumber}/${pdfIdeas.length})`
+                                          : isReadyToGenerateYellow
+                                            ? `Generate Idea (#${nextPdfIdeaNumber}/${pdfIdeas.length})`
+                                            : `Auto-Fill Idea (#${nextPdfIdeaNumber}/${pdfIdeas.length})`
+                                      : isSrFailed
+                                        ? 'Failed • Retry'
+                                        : isSrUsed
+                                          ? (autoRunMode ? 'Generated • Run Again' : 'Applied • Re-analyze')
+                                          : autoRunMode
+                                            ? 'Analyze & Generate'
+                                            : (autoFillMode === 'image' ? 'Auto-Fill from Image' : 'Auto-Fill Settings')}
                             </span>
                           </button>
                           
@@ -4181,6 +4692,7 @@ export default function App() {
                                 onClick={() => {
                                   if (autoFillMode === 'image') {
                                     setReferenceImage(null);
+                                    clearPdfBrief();
                                   } else {
                                     setOptions(prev => ({ ...prev, smartRefinementText: '' }));
                                   }
@@ -4355,12 +4867,12 @@ export default function App() {
             <span className="uppercase tracking-wider text-[10px]">Open Parameters</span>
           </button>
         )}
-        {(isGenerating || isAnalyzing || apiTrackerState.visible) && (() => {
+        {(isGenerating || isAnalyzing || isExtractingPdfIdeas || apiTrackerState.visible) && (() => {
           const liveModelValue = apiTrackerState.currentModel || options.model;
           const liveModelMatch = OPTIONS.model.find(m => m.value === liveModelValue);
           const liveModelDisplay = liveModelMatch ? liveModelMatch.label : liveModelValue;
           const liveEngine = (apiTrackerState.currentProvider || activeProvider).toUpperCase();
-          const isAnalyzeStage = !isGenerating && (apiTrackerState.stage === 'analyzing' || isAnalyzing);
+          const isAnalyzeStage = !isGenerating && (apiTrackerState.stage === 'analyzing' || isAnalyzing || isExtractingPdfIdeas);
           const elapsedSec = (trackerElapsedMs / 1000).toFixed(1);
           const remainingKeys = Math.max(0, apiTrackerState.totalKeys - apiTrackerState.currentKeyIndex);
           const engineBadgeColor =
@@ -4506,43 +5018,12 @@ export default function App() {
         })()}
 
         <div className={`mx-auto px-3.5 sm:px-6 md:px-8 py-6 sm:py-10 md:py-14 min-h-full flex flex-col transition-all duration-300 ${containerMaxWidth}`}>
-          {authUser && (pendingLocalBatches.length > 0 || pendingLocalKeys.length > 0) && (
-            <div className="mb-5 p-3.5 sm:p-4 rounded-2xl bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/30 backdrop-blur-xl flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <ShieldCheck size={16} className="text-blue-500 shrink-0" />
-                <p className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100">
-                  Found{' '}
-                  {[
-                    pendingLocalBatches.length > 0
-                      ? `${pendingLocalBatches.reduce((sum, b) => sum + b.prompts.length, 0)} local prompt(s)`
-                      : '',
-                    pendingLocalKeys.length > 0
-                      ? `${pendingLocalKeys.length} local API key(s)`
-                      : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' & ')}{' '}
-                  from before sign-in. Encrypt &amp; save to your cloud account?
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleSavePendingLocalToCloud}
-                  disabled={isImportingLocalToCloud}
-                  className="px-3.5 py-1.5 rounded-xl text-[11px] font-bold uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  {isImportingLocalToCloud ? 'Encrypting...' : 'Encrypt & Save'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDismissPendingLocal}
-                  disabled={isImportingLocalToCloud}
-                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white bg-black/[0.04] dark:bg-white/[0.06] transition-colors cursor-pointer"
-                >
-                  Dismiss
-                </button>
-              </div>
+          {authUser && isAutoMigratingLocal && (
+            <div className="mb-5 p-3.5 sm:p-4 rounded-2xl bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/30 backdrop-blur-xl flex items-center gap-2.5">
+              <Loader2 size={16} className="text-blue-500 animate-spin shrink-0" />
+              <p className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100">
+                Auto-encrypting &amp; syncing your local prompts and API keys to your account...
+              </p>
             </div>
           )}
 
@@ -5538,42 +6019,12 @@ export default function App() {
                       </button>
                     </div>
 
-                    {(pendingLocalBatches.length > 0 || pendingLocalKeys.length > 0) && (
-                      <div className="p-4 sm:p-5 rounded-2xl bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <ShieldCheck size={18} className="text-blue-500 shrink-0" />
-                          <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                            {[
-                              pendingLocalBatches.length > 0
-                                ? `${pendingLocalBatches.reduce((sum, b) => sum + b.prompts.length, 0)} local prompt(s)`
-                                : '',
-                              pendingLocalKeys.length > 0
-                                ? `${pendingLocalKeys.length} local API key(s)`
-                                : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' & ')}{' '}
-                            from before login are ready to encrypt &amp; save to your account.
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={handleSavePendingLocalToCloud}
-                            disabled={isImportingLocalToCloud}
-                            className="px-3.5 py-2 rounded-xl text-[11px] font-bold uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer disabled:opacity-60"
-                          >
-                            {isImportingLocalToCloud ? 'Encrypting...' : 'Encrypt & Save'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleDismissPendingLocal}
-                            disabled={isImportingLocalToCloud}
-                            className="px-3 py-2 rounded-xl text-[11px] font-bold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white bg-black/[0.05] dark:bg-white/[0.06] transition-colors cursor-pointer"
-                          >
-                            Dismiss
-                          </button>
-                        </div>
+                    {isAutoMigratingLocal && (
+                      <div className="p-4 sm:p-5 rounded-2xl bg-blue-500/10 dark:bg-blue-500/15 border border-blue-500/30 flex items-center gap-3">
+                        <Loader2 size={18} className="text-blue-500 animate-spin shrink-0" />
+                        <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          Auto-encrypting &amp; syncing your pre-login prompts and API keys to your account...
+                        </p>
                       </div>
                     )}
 
@@ -5684,7 +6135,7 @@ export default function App() {
                             .filter(Boolean)
                             .join(' & ')}
                         </span>{' '}
-                        on this device — you can encrypt &amp; save them right after signing in.
+                        on this device — they will automatically encrypt &amp; sync to your account right after signing in.
                       </p>
                     )}
                   </div>
@@ -6107,7 +6558,11 @@ export default function App() {
             <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-t border-black/[0.04] dark:border-white/[0.06] bg-slate-50/70 dark:bg-slate-950/60 backdrop-blur-xl flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3 shrink-0">
                <div className="flex items-center gap-2 text-[11px] text-slate-400 dark:text-slate-500">
                  <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
-                 <span>Preferences & API keys are securely saved locally</span>
+                 <span>
+                   {authUser
+                     ? 'Real-time cloud sync active • Prompts, settings & encrypted API keys auto-save'
+                     : 'Guest mode • Preferences & API keys are saved locally until you sign in'}
+                 </span>
                </div>
                
                <div className="flex items-center justify-end gap-2.5 w-full sm:w-auto">

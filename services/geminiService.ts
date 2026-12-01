@@ -1,4 +1,19 @@
-import { PromptOptions, HistoricalPrompt } from "../types";
+import { PromptOptions, HistoricalPrompt, PdfBriefIdea } from "../types";
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s (504). Rotating to next API key.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function formatApiErrorMessage(error: any, provider: 'gemini' | 'groq' | 'mistral' | 'openrouter' = 'gemini'): string {
   let msg = String(error?.message || error || 'Verification failed');
@@ -484,23 +499,31 @@ Return ONLY this JSON structure, no markdown:
   "activeFields": { ... }
 }`;
   } else {
-    analysisPrompt = `Analyze this description 
-  and determine the best matching settings from 
-  these available options:
+    analysisPrompt = `Analyze this visual concept / commercial stock brief description and configure ALL visually relevant settings from these available options:
   ${JSON.stringify(availableOptions)}
   
-  Return ONLY a JSON object matching this structure 
-  with your best-guess values for each field based 
-  on what you observe.
+  Return ONLY a JSON object matching the schema below.
   
-  1. "settings": The values for the fields. If you cannot determine a field, set it to "Default / Auto". For 'characterBackground', select the best matching cultural/ethnic background if implied by the text.
+  1. "settings": Pick the EXACT matching "value" string from the provided options above for every field (NEVER return labels, NEVER invent values outside the list).
+  ACTIVE SETTING MAPPING MANDATE (CRITICAL):
+  - DO NOT lazily leave fields as "Default / Auto" when the concept clearly implies a medium, visual style, subject, environment, lighting, color mood, material, framing, camera angle, or shadow style!
+  - Actively select concrete, cohesive values from the options for: 'subject', 'imageMedium', 'visualType', 'materialStyle', 'environment', 'colorMood', 'lighting', 'framing', 'cameraAngle', 'subjectPosition', 'shadowStyle' (and 'characterBackground', 'ageRange', 'interaction' whenever a human is present).
+  - ONLY set a field to "Default / Auto" (and FALSE in 'activeFields') when it genuinely does NOT apply to this scene (for example, human fields on a non-human scene, or photographic optics on a flat 2D vector/pattern).
+  - COHERENCE & MEDIUM RULES:
+    * Photography -> 'imageMedium': "Photography", 'visualType': one of "Standard photo", "Ultra Realistic", "Cinematic", "Cinematic Film (Kodak Portra)", "Minimalist Studio Photo", "Hyper Detailed", "Documentary / Editorial".
+    * 3D Render / CGI / Clay -> 'imageMedium': "3D & CGI", 'visualType': one of "Premium 3D Icon", "3D Render", "3D illustration", "Isometric 3D", "Claymorphism", "Abstract Environmental 3D".
+    * Illustration / Vector / Seamless Pattern / Flat Graphic -> 'imageMedium': "Art & Illustration", 'visualType': one of "Anime Style", "Oil Painting", "Minimalist Vector", "Flat Illustration", "Flat Line Icon", "Paper Cut Art", "Line Art".
+  - SEAMLESS PATTERNS, TEXTURES & WALLPAPERS RULE:
+    * If the concept is a seamless pattern, textile motif (e.g., batik, alpona, floral repeat), paper/grunge texture, or abstract flat graphic background: set 'subject' to "Background / Landscape only" or "Abstract Shape / Graphic Element", 'imageMedium' to "Art & Illustration", 'visualType' to "Minimalist Vector" or "Flat Illustration", 'environment' to "Solid Color / Studio", 'materialStyle' to "Matte / Soft", pick the matching 'colorMood', and set human + camera/lighting/shadow fields strictly to FALSE in 'activeFields'.
+  - CULTURAL CONTEXT: For 'characterBackground', select the best matching cultural/ethnic background whenever a human is described or implied by cultural/regional cues in the brief.
+  - ABSTRACT MARKETING RESTRAINT: Set abstract marketing metadata fields ('conceptFocus', 'targetMarket', 'authenticity', 'qualityCamera') to "Default / Auto" and FALSE in 'activeFields' unless explicitly requested, so visual settings stay focused on concrete photographic/artistic controls.
   
-  2. "smartRefinement": A concise core description of the main subject and their specific action/appearance based on the input. Maximum 25 words for standard scenes (or 35–48 words for modern abstract, optical, geometric graphic, or 3D glass backgrounds so exact geometry, multi-stop gradients, optical effects, grain/smooth finish, and depth are preserved). If a person/human is described, observe and explicitly state their GENDER (e.g., "man", "woman", "boy", "girl", "baby") AND exact person count when multiple people are present (e.g., "two businesswomen shaking hands", "a couple walking together"). If the gender is completely unspecified or neutral, use "person". DO NOT specify age categories (like "young adult" or "senior") in this field, as age is mapped to the 'settings' object separately. For BODY BUILD, ONLY mention it if they are distinctly outside the average/standard norm (e.g., "plus-size", "heavy-set", "muscular"). If they have an average/slim body, DO NOT mention their body type at all. FACELESS & ACTION CROP RULE: If the concept focuses on hands, gestures, or cropped body parts without showing a face (e.g. holding a product, typing, wrist pain, cleaning surface), describe this framing clearly (e.g. "close-up on hands and torso, faceless composition") and omit eye gaze direction. CONCEPTUAL FLAT-LAY & TABLETOP STILL LIFE RULE: If the concept is a conceptual business/abstract tabletop still life (wooden blocks, tokens, magnifying glasses, puzzle pieces, checklists, or progress bars with minimalist 2D line icons/symbols on a solid pastel or studio background, with or without a cropped hand/fingers interacting), focus on the physical props, minimalist 2D icons, and clean composition with ample copy space. Do NOT invent full-body characters or business suits. CAMERA DIRECTION RULE: If the face is visible and the text mentions looking at the camera, rephrase it to "looking forward" or "making eye contact"; DO NOT use the word "camera". UNIVERSAL UNBRANDED RULE (ALL MODES): Strip any brand names, logos, or printed text from bottles, cans, cups, devices, bags, signs, or clothing${isProdPreservation ? ' (except the hero referenced product)' : ''}, and rewrite them using positive blank-surface wording (e.g. "plain unbranded clear glass bottle with a completely blank smooth surface", "plain solid-color unbranded t-shirt"). ${isProdPreservation ? `STRICT PRODUCT PRESERVATION DIRECTIVE (PRODUCT PRESERVATION ACTIVE): Refer to the hero item as "the referenced product" without specific dispenser mechanic words like "pump bottle" or "dropper". Preserve the scene, surface, and pose context accurately.` : isHumanPreservation ? `STRICT HUMAN IDENTITY & POSE TRANSFER PRESERVATION DIRECTIVE (HUMAN PRESERVATION ACTIVE): Describe the subject's gender, exact pose, posture, plain unbranded wardrobe, and natural expression. STRICTLY DO NOT write specific hair cut, hair style, hair color, skin tone, or permanent facial landmarks, so that visual reference face photos retain 100% identity without conflicting text overrides.` : `Describe containers, clothing, and settings cleanly with natural colors and blank unbranded surfaces.`} AVOID specifying race, ethnicity, or age IN THIS FIELD. Focus on gender, notable body build, core action, and props. No technical camera or lighting terms.
+  2. "smartRefinement": A concise core description of the main subject and their specific action/appearance based on the input. Maximum 25 words for standard scenes (or 35–48 words for modern abstract, optical, geometric graphic, seamless patterns, or 3D glass backgrounds so exact geometry, multi-stop gradients, motifs, optical effects, grain/smooth finish, and depth are preserved). If a person/human is described, observe and explicitly state their GENDER (e.g., "man", "woman", "boy", "girl", "baby") AND exact person count when multiple people are present (e.g., "two businesswomen shaking hands", "a couple walking together"). If the gender is completely unspecified or neutral, use "person". DO NOT specify age categories (like "young adult" or "senior") in this field, as age is mapped to the 'settings' object separately. For BODY BUILD, ONLY mention it if they are distinctly outside the average/standard norm (e.g., "plus-size", "heavy-set", "muscular"). If they have an average/slim body, DO NOT mention their body type at all. FACELESS & ACTION CROP RULE: If the concept focuses on hands, gestures, or cropped body parts without showing a face (e.g. holding a product, typing, wrist pain, cleaning surface), describe this framing clearly (e.g. "close-up on hands and torso, faceless composition") and omit eye gaze direction. CONCEPTUAL FLAT-LAY & TABLETOP STILL LIFE RULE: If the concept is a conceptual business/abstract tabletop still life (wooden blocks, tokens, magnifying glasses, puzzle pieces, checklists, or progress bars with minimalist 2D line icons/symbols on a solid pastel or studio background, with or without a cropped hand/fingers interacting), focus on the physical props, minimalist 2D icons, and clean composition with ample copy space. Do NOT invent full-body characters or business suits. CAMERA DIRECTION RULE: If the face is visible and the text mentions looking at the camera, rephrase it to "looking forward" or "making eye contact"; DO NOT use the word "camera". UNIVERSAL UNBRANDED RULE (ALL MODES): Strip any brand names, logos, or printed text from bottles, cans, cups, devices, bags, signs, or clothing${isProdPreservation ? ' (except the hero referenced product)' : ''}, and rewrite them using positive blank-surface wording (e.g. "plain unbranded clear glass bottle with a completely blank smooth surface", "plain solid-color unbranded t-shirt"). ${isProdPreservation ? `STRICT PRODUCT PRESERVATION DIRECTIVE (PRODUCT PRESERVATION ACTIVE): Refer to the hero item as "the referenced product" without specific dispenser mechanic words like "pump bottle" or "dropper". Preserve the scene, surface, and pose context accurately.` : isHumanPreservation ? `STRICT HUMAN IDENTITY & POSE TRANSFER PRESERVATION DIRECTIVE (HUMAN PRESERVATION ACTIVE): Describe the subject's gender, exact pose, posture, plain unbranded wardrobe, and natural expression. STRICTLY DO NOT write specific hair cut, hair style, hair color, skin tone, or permanent facial landmarks, so that visual reference face photos retain 100% identity without conflicting text overrides.` : `Describe containers, clothing, and settings cleanly with natural colors and blank unbranded surfaces.`} AVOID specifying race, ethnicity, or age IN THIS FIELD. Focus on gender, notable body build, core action, and props. No technical camera or lighting terms.
   
-  3. "activeFields": A boolean map of the fields. Set to true if the field is RELEVANT to the scene, even if not explicitly described. Set to false ONLY if the field is completely irrelevant to the scene context. You MUST provide a boolean value for ALL of these keys: subject, characterBackground, ageRange, interaction, targetMarket, imageMedium, visualType, materialStyle, conceptFocus, authenticity, environment, colorMood, qualityCamera, framing, cameraAngle, lighting, shadowStyle.
-  IMPORTANT LOGIC: If there are people or characters in the scene, 'characterBackground', 'ageRange', and 'interaction' MUST be true (EXCEPT when Human Preservation is active: set 'characterBackground' to false). If there are NO people/characters, 'characterBackground', 'ageRange', and 'interaction' MUST be false, and 'subject' MUST be mapped to a non-human category (like "No person", "Isolated Object", "Background", "Domestic Pet (Cat, Dog, etc.)", or "Wild Animal / Bird"). For wild birds or outdoor wildlife, ALWAYS use "Wild Animal / Bird" (never "Domestic Pet"). For outdoor streets, rain, night markets, parks, or train platforms, NEVER set 'lighting' to "Warm indoor" or "Soft studio". If the concept is a flat illustration or 2D vector art, you MUST set photographic fields (qualityCamera, framing, cameraAngle, lighting, shadowStyle, authenticity) to false, as they do not apply to flat graphics.
+  3. "activeFields": A boolean map of the fields. Set to true for every field that has a concrete non-default value relevant to this scene; set to false for fields set to "Default / Auto" or irrelevant to this scene. You MUST provide a boolean value for ALL of these keys: subject, characterBackground, ageRange, interaction, targetMarket, imageMedium, visualType, materialStyle, conceptFocus, authenticity, environment, colorMood, qualityCamera, framing, cameraAngle, lighting, shadowStyle.
+  IMPORTANT LOGIC: If there are people or characters in the scene, 'characterBackground', 'ageRange', and 'interaction' MUST be true (EXCEPT when Human Preservation is active: set 'characterBackground' to false). If there are NO people/characters, 'characterBackground', 'ageRange', and 'interaction' MUST be false, and 'subject' MUST be mapped to a non-human category (like "No person (product)", "Isolated Object (PNG Ready)", "Background / Landscape only", "Abstract Shape / Graphic Element", "Still life / Food & Drink", "Domestic Pet (Cat, Dog, etc.)", or "Wild Animal / Bird"). For wild birds or outdoor wildlife, ALWAYS use "Wild Animal / Bird" (never "Domestic Pet"). For outdoor streets, rain, night markets, parks, or train platforms, NEVER set 'lighting' to "Warm indoor" or "Soft studio". If the concept is a flat illustration, seamless pattern, or 2D vector art, you MUST set photographic fields (qualityCamera, framing, cameraAngle, lighting, shadowStyle, authenticity) to false, as they do not apply to flat graphics.
   SPECIAL RULE FOR PRODUCTS & ISOLATED OBJECTS: If describing a product in an environment, on a desk/table, or with background atmosphere, set 'subject' to "No person (product)". If the description explicitly specifies a cutout, PNG, transparent background, or isolated object on white/solid background with no environment or floor shadows, set 'subject' to "Isolated Object (PNG Ready)".
-  SPECIAL RULE FOR HAND-ONLY CROPS & TABLETOP PROPS: If ONLY a hand or fingers interact with tabletop props/objects (faceless conceptual flat-lay or still life): set 'subject' to "Still life / Food & Drink" or "No person (product)", set 'characterBackground' and 'ageRange' to FALSE in 'activeFields' (and 'Default / Auto' in settings), set 'framing' to "Top View / Flat Lay" or "Close-up / Cropped Action (Faceless)", and set 'environment' to "Solid Color / Studio Background".
+  SPECIAL RULE FOR HAND-ONLY CROPS & TABLETOP PROPS: If ONLY a hand or fingers interact with tabletop props/objects (faceless conceptual flat-lay or still life): set 'subject' to "Still life / Food & Drink" or "No person (product)", set 'characterBackground' and 'ageRange' to FALSE in 'activeFields' (and 'Default / Auto' in settings), set 'framing' to "Top View / Flat Lay" or "Close-up / Cropped Action (Faceless)", and set 'environment' to "Solid Color / Studio".
   MODERN ABSTRACT, OPTICAL, GRAPHIC & 3D GLASS BACKGROUND RULE: If describing an abstract wallpaper, flat luminous curved gradient waves with analog grain, horizontal scanline motion-blur light streaks, 2D Swiss/Bauhaus geometric gradient grids, straight-on vertical reeded/fluted glass sheets refracting glowing liquid waves, or 3D frosted glass card sequences in perspective: set ALL human fields ('characterBackground', 'ageRange', 'interaction', 'authenticity') strictly to FALSE and NEVER set 'environment' to any physical room (never "Scientific Research Lab", "Modern Office", etc.). For flat 2D luminous curved gradients, 2D Swiss/Bauhaus grids, and horizontal scanline motion-blur streaks, map 'imageMedium' to "Art & Illustration", 'visualType' to "Flat Illustration" or "Minimalist Vector", and turn photographic fields (qualityCamera, framing, cameraAngle, lighting, shadowStyle) to FALSE. For straight-on vertical reeded/fluted glass sheets (NEVER call them "columns" or "pillars") or 3D frosted glass card perspective sequences, map 'imageMedium' to "3D & CGI", 'visualType' to "Abstract Environmental 3D" or "3D Render", 'environment' to "Solid Color / Studio" or "Pitch Black / Void", and turn 'framing', 'cameraAngle', 'shadowStyle' to FALSE.
   
   {
@@ -553,11 +576,11 @@ Return ONLY this JSON structure, no markdown:
       let routeUnavailable = false;
       let serverErrMsg = '';
       try {
-        const response = await fetch('/api/gemini/analyze', {
+        const response = await fetchWithTimeout('/api/gemini/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ contents, apiKey: finalKey })
-        });
+        }, 28000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.text || "";
@@ -572,8 +595,13 @@ Return ONLY this JSON structure, no markdown:
           serverErrMsg = errData.error || `Gemini analysis failed (${response.status})`;
         }
       } catch (e: any) {
-        routeUnavailable = true;
-        serverErrMsg = e?.message || 'Gemini analysis route unreachable';
+        const errMsg = String(e?.message || '');
+        if (errMsg.toLowerCase().includes('timed out') || errMsg.includes('504')) {
+          serverErrMsg = errMsg;
+        } else {
+          routeUnavailable = true;
+          serverErrMsg = errMsg || 'Gemini analysis route unreachable';
+        }
       }
 
       // Direct fallback ONLY if server route is unavailable (e.g. static hosting) and user has a custom key
@@ -587,10 +615,12 @@ Return ONLY this JSON structure, no markdown:
           }
           return { text: item.text };
         });
-        const candidateModels = ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
+        const candidateModels = isVertexKey
+          ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
+          : ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
         const standardEndpoint = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(finalKey)}`;
         const vertexEndpoint = (m: string) => `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${m}:generateContent?key=${encodeURIComponent(finalKey)}`;
-        const endpoints = isVertexKey ? [vertexEndpoint, standardEndpoint] : [standardEndpoint, vertexEndpoint];
+        const endpoints = isVertexKey ? [vertexEndpoint] : [standardEndpoint];
 
         for (const buildUrl of endpoints) {
           let rateLimited = false;
@@ -601,14 +631,14 @@ Return ONLY this JSON structure, no markdown:
               if (m.includes('2.5-flash') || m === 'gemini-flash-latest') {
                 generationConfig.thinkingConfig = { thinkingBudget: 0 };
               }
-              const directRes = await fetch(buildUrl(m), {
+              const directRes = await fetchWithTimeout(buildUrl(m), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   contents: [{ role: 'user', parts: restParts }],
                   generationConfig
                 })
-              });
+              }, 22000);
               if (directRes.ok) {
                 const directData = await directRes.json();
                 rawText = directData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
@@ -668,7 +698,7 @@ Return ONLY this JSON structure, no markdown:
       let lastGroqErr: any = null;
       for (const m of groqModels) {
         onAttempt?.({ provider: 'groq', model: m, statusMessage: `ANALYZING VIA GROQ (${m})...` });
-        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        const response = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${finalKey}`,
@@ -680,7 +710,7 @@ Return ONLY this JSON structure, no markdown:
             temperature: 0.2,
             response_format: { type: 'json_object' }
           })
-        });
+        }, 25000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.choices?.[0]?.message?.content || "";
@@ -714,7 +744,7 @@ Return ONLY this JSON structure, no markdown:
       let lastMistralErr: any = null;
       for (const m of mistralModels) {
         onAttempt?.({ provider: 'mistral', model: m, statusMessage: `ANALYZING VIA MISTRAL (${m})...` });
-        const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
+        const response = await fetchWithTimeout('https://api.mistral.ai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${finalKey}`,
@@ -726,7 +756,7 @@ Return ONLY this JSON structure, no markdown:
             temperature: 0.2,
             response_format: { type: 'json_object' }
           })
-        });
+        }, 25000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.choices?.[0]?.message?.content || "";
@@ -760,7 +790,7 @@ Return ONLY this JSON structure, no markdown:
       let lastOrErr: any = null;
       for (const m of orModels) {
         onAttempt?.({ provider: 'openrouter', model: m, statusMessage: `ANALYZING VIA OPENROUTER (${m})...` });
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        const response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${finalKey}`,
@@ -771,7 +801,7 @@ Return ONLY this JSON structure, no markdown:
             messages: orMessages,
             temperature: 0.2
           })
-        });
+        }, 25000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.choices?.[0]?.message?.content || "";
@@ -811,6 +841,360 @@ Return ONLY this JSON structure, no markdown:
     return parsed;
   } catch (error: any) {
     console.warn("Analysis Error:", error);
+    const formatted = formatApiErrorMessage(error, provider);
+    throw new Error(formatted);
+  }
+}
+
+export async function extractPdfBriefIdeas(
+  pdfInput: { mode: 'text' | 'image'; text: string; imageBase64?: string; mimeType?: string },
+  apiKey: string,
+  provider: 'gemini' | 'groq' | 'mistral' | 'openrouter' = 'gemini',
+  existingTitles: string[] = [],
+  count: number = 5,
+  onAttempt?: (info: { provider: 'gemini' | 'groq' | 'mistral' | 'openrouter'; model: string; statusMessage?: string }) => void
+): Promise<PdfBriefIdea[]> {
+  const finalKey = apiKey ? apiKey.trim() : '';
+  if (provider !== 'gemini' && !finalKey) {
+    throw new Error("No API Key found. Please configure your key in settings.");
+  }
+
+  const targetCount = Math.min(Math.max(count, 1), 8);
+  const avoidBlock = existingTitles.length > 0
+    ? `\nAVOID DUPLICATING THESE ALREADY-CREATED IDEAS (generate ${targetCount} COMPLETELY DIFFERENT visual concepts/angles/subjects from the brief):\n- ${existingTitles.join('\n- ')}\n`
+    : '';
+
+  const extractionPrompt = `You are a Senior Commercial Microstock Art Director analyzing a contributor Search Trends / Briefing PDF (such as from Freepik / Magnific Contributors).
+
+TASK:
+Extract exactly ${targetCount} distinct, high-demand, standalone STILL IMAGE concepts from this briefing that a contributor can generate and upload directly as JPG/PNG stock images.
+
+STRICT IMAGE-ONLY FILTER (CRITICAL):
+- INCLUDE ONLY standalone visual still-image concepts that buyers download as images:
+  * Photography (editorial portraits, authentic lifestyle, cultural scenes, landscapes, food, still life, architecture, macro)
+  * Backgrounds, Seamless Patterns & Textures (e.g., batik/alpona/rangoli patterns, grunge/grainy textures, abstract graphic wallpapers)
+  * 3D Renders / 3D Icons / Clean Visual Illustrations (flat editorial illustration, cultural art, 3D conceptual scenes)
+- STRICTLY EXCLUDE non-image formats:
+  * NO PSD Templates, flyers, posters with editable text, trifold brochures, social media kits, or smart-object mockups
+  * NO Videos, timelapses, animated intros, logo reveals, or motion graphic loops
+  * NO Editable AI/EPS vector maps with province labels, text infographics, flags/political borders, or text-heavy typography layouts
+
+DIVERSITY & ANTI-REPETITION MANDATE:
+- Every single one of the ${targetCount} ideas MUST represent a COMPLETELY DIFFERENT subject/scene/keyword angle from the brief (never repeat the same subject twice).
+- Preserve the brief's authentic cultural identity, quality guidelines, and recommended color palettes inside each idea's "srDescription".
+- Keep each "srDescription" concrete, visual, single-scene, and commercial-stock ready (18–35 words): state exact subject (with gender if human), core action/pose or object arrangement, authentic setting/surface, visual medium/style (e.g., editorial photography, seamless vector pattern, 3D render, fine-grain texture), and recommended color palette/mood from the brief. Never mention brand names, logos, or readable text.${avoidBlock}
+
+Return ONLY valid JSON (no markdown fences) matching this exact schema:
+{
+  "ideas": [
+    {
+      "title": "Short 2-5 word catchy label",
+      "keyword": "primary target search keyword from the PDF",
+      "mediumHint": "Photography" | "3D & CGI" | "Art & Illustration",
+      "srDescription": "Concrete 18-35 word single-scene visual description incorporating the brief's authentic style & color palette guidelines"
+    }
+  ]
+}`;
+
+  const isImagePdf = pdfInput.mode === 'image' && !!pdfInput.imageBase64;
+  const briefContentText = pdfInput.text?.trim() || '';
+
+  try {
+    let rawText = '';
+
+    if (provider === 'gemini') {
+      const contents: any[] = isImagePdf
+        ? [
+            { text: extractionPrompt },
+            { inlineData: { mimeType: pdfInput.mimeType || 'image/jpeg', data: pdfInput.imageBase64 } }
+          ]
+        : [{ text: `${extractionPrompt}\n\n=== BRIEFING PDF CONTENT ===\n${briefContentText}` }];
+
+      const expectedModel = finalKey ? 'gemini-2.5-flash' : 'gemini-4-hydrogen';
+      onAttempt?.({
+        provider: 'gemini',
+        model: expectedModel,
+        statusMessage: 'EXTRACTING BRIEF IDEAS VIA GEMINI...'
+      });
+
+      let serverSucceeded = false;
+      let routeUnavailable = false;
+      let serverErrMsg = '';
+      try {
+        const response = await fetchWithTimeout('/api/gemini/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents, apiKey: finalKey })
+        }, 28000);
+        if (response.ok) {
+          const data = await response.json();
+          rawText = data.text || '';
+          if (data.model) onAttempt?.({ provider: 'gemini', model: data.model });
+          if (rawText) serverSucceeded = true;
+        } else if (response.status === 404 || response.status === 405) {
+          routeUnavailable = true;
+        } else {
+          const errData = await response.json().catch(() => ({}));
+          serverErrMsg = errData.error || `Gemini PDF extraction failed (${response.status})`;
+        }
+      } catch (e: any) {
+        const errMsg = String(e?.message || '');
+        if (errMsg.toLowerCase().includes('timed out') || errMsg.includes('504')) {
+          serverErrMsg = errMsg;
+        } else {
+          routeUnavailable = true;
+          serverErrMsg = errMsg || 'Gemini analysis route unreachable';
+        }
+      }
+
+      if (!serverSucceeded && routeUnavailable && finalKey) {
+        let directSuccess = false;
+        let lastDirectErr: any = null;
+        const isVertexKey = finalKey.startsWith('AQ.');
+        const restParts = contents.map((item: any) =>
+          item.inlineData
+            ? { inline_data: { mime_type: item.inlineData.mimeType, data: item.inlineData.data } }
+            : { text: item.text }
+        );
+        const candidateModels = isVertexKey
+          ? ['gemini-2.5-flash', 'gemini-2.5-flash-lite']
+          : ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
+        const standardEndpoint = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(finalKey)}`;
+        const vertexEndpoint = (m: string) => `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${m}:generateContent?key=${encodeURIComponent(finalKey)}`;
+        const endpoints = isVertexKey ? [vertexEndpoint] : [standardEndpoint];
+
+        for (const buildUrl of endpoints) {
+          let rateLimited = false;
+          for (const m of candidateModels) {
+            onAttempt?.({ provider: 'gemini', model: m, statusMessage: `READING BRIEF WITH ${m.toUpperCase()}...` });
+            try {
+              const generationConfig: Record<string, any> = { responseMimeType: 'application/json' };
+              if (m.includes('2.5-flash') || m === 'gemini-flash-latest') {
+                generationConfig.thinkingConfig = { thinkingBudget: 0 };
+              }
+              const directRes = await fetchWithTimeout(buildUrl(m), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ contents: [{ role: 'user', parts: restParts }], generationConfig })
+              }, 22000);
+              if (directRes.ok) {
+                const directData = await directRes.json();
+                rawText = directData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                if (rawText) {
+                  directSuccess = true;
+                  break;
+                }
+              } else {
+                const errText = await directRes.text();
+                let parsedMsg = errText;
+                try { parsedMsg = JSON.parse(errText).error?.message || errText; } catch {}
+                lastDirectErr = new Error(parsedMsg || `Gemini PDF extraction failed (${directRes.status})`);
+                const errLower = parsedMsg.toLowerCase();
+                if (directRes.status === 429 || errLower.includes('quota') || errLower.includes('resource_exhausted')) {
+                  rateLimited = true;
+                  break;
+                }
+                if (directRes.status === 401 || directRes.status === 403 || errLower.includes('api key not valid') || errLower.includes('api_key_invalid')) {
+                  break;
+                }
+                if (directRes.status === 404 || directRes.status === 400 || directRes.status === 503) continue;
+                break;
+              }
+            } catch (networkErr: any) {
+              lastDirectErr = networkErr;
+              break;
+            }
+          }
+          if (directSuccess || rateLimited) break;
+        }
+        if (directSuccess) {
+          serverSucceeded = true;
+        } else if (lastDirectErr) {
+          throw lastDirectErr;
+        }
+      }
+
+      if (!serverSucceeded) {
+        throw new Error(serverErrMsg || 'No Gemini API key found. Please add your Gemini API key in Config.');
+      }
+    } else if (provider === 'groq') {
+      const groqModels = isImagePdf
+        ? ['meta-llama/llama-4-scout-17b-16e-instruct']
+        : ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+      const groqMessages = isImagePdf
+        ? [{
+            role: 'user',
+            content: [
+              { type: 'text', text: extractionPrompt },
+              { type: 'image_url', image_url: { url: `data:${pdfInput.mimeType || 'image/jpeg'};base64,${pdfInput.imageBase64}` } }
+            ]
+          }]
+        : [{ role: 'user', content: `${extractionPrompt}\n\n=== BRIEFING PDF CONTENT ===\n${briefContentText}` }];
+
+      let groqSuccess = false;
+      let lastGroqErr: any = null;
+      for (const m of groqModels) {
+        onAttempt?.({ provider: 'groq', model: m, statusMessage: `READING BRIEF VIA GROQ (${m})...` });
+        const response = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${finalKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: m, messages: groqMessages, temperature: 0.35, response_format: { type: 'json_object' } })
+        }, 25000);
+        if (response.ok) {
+          const data = await response.json();
+          rawText = data.choices?.[0]?.message?.content || '';
+          if (rawText) {
+            groqSuccess = true;
+            break;
+          }
+        } else {
+          let errText = await response.text();
+          try { const parsed = JSON.parse(errText); errText = parsed.error?.message || errText; } catch {}
+          lastGroqErr = new Error(`Groq API Error: ${response.status} - ${errText}`);
+          if (response.status === 404 || response.status === 400 || response.status === 503) continue;
+          throw lastGroqErr;
+        }
+      }
+      if (!groqSuccess && lastGroqErr) throw lastGroqErr;
+    } else if (provider === 'mistral') {
+      const mistralModels = isImagePdf
+        ? ['pixtral-12b-2409', 'mistral-small-latest']
+        : ['mistral-small-latest', 'mistral-large-latest'];
+      const mistralMessages = isImagePdf
+        ? [{
+            role: 'user',
+            content: [
+              { type: 'text', text: extractionPrompt },
+              { type: 'image_url', image_url: { url: `data:${pdfInput.mimeType || 'image/jpeg'};base64,${pdfInput.imageBase64}` } }
+            ]
+          }]
+        : [{ role: 'user', content: `${extractionPrompt}\n\n=== BRIEFING PDF CONTENT ===\n${briefContentText}` }];
+
+      let mistralSuccess = false;
+      let lastMistralErr: any = null;
+      for (const m of mistralModels) {
+        onAttempt?.({ provider: 'mistral', model: m, statusMessage: `READING BRIEF VIA MISTRAL (${m})...` });
+        const response = await fetchWithTimeout('https://api.mistral.ai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${finalKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: m, messages: mistralMessages, temperature: 0.35, response_format: { type: 'json_object' } })
+        }, 25000);
+        if (response.ok) {
+          const data = await response.json();
+          rawText = data.choices?.[0]?.message?.content || '';
+          if (rawText) {
+            mistralSuccess = true;
+            break;
+          }
+        } else {
+          let errText = await response.text();
+          try { const parsed = JSON.parse(errText); errText = parsed.error?.message || parsed.message || errText; } catch {}
+          lastMistralErr = new Error(`Mistral API Error: ${response.status} - ${errText}`);
+          if (response.status === 404 || response.status === 400 || response.status === 503) continue;
+          throw lastMistralErr;
+        }
+      }
+      if (!mistralSuccess && lastMistralErr) throw lastMistralErr;
+    } else if (provider === 'openrouter') {
+      const orModels = isImagePdf
+        ? ['google/gemma-3-27b-it:free', 'openrouter/free']
+        : ['meta-llama/llama-3.3-70b-instruct:free', 'google/gemma-3-27b-it:free', 'openrouter/free'];
+      const orMessages = isImagePdf
+        ? [{
+            role: 'user',
+            content: [
+              { type: 'text', text: extractionPrompt },
+              { type: 'image_url', image_url: { url: `data:${pdfInput.mimeType || 'image/jpeg'};base64,${pdfInput.imageBase64}` } }
+            ]
+          }]
+        : [{ role: 'user', content: `${extractionPrompt}\n\n=== BRIEFING PDF CONTENT ===\n${briefContentText}` }];
+
+      let orSuccess = false;
+      let lastOrErr: any = null;
+      for (const m of orModels) {
+        onAttempt?.({ provider: 'openrouter', model: m, statusMessage: `READING BRIEF VIA OPENROUTER (${m})...` });
+        const response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${finalKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: m, messages: orMessages, temperature: 0.35 })
+        }, 25000);
+        if (response.ok) {
+          const data = await response.json();
+          rawText = data.choices?.[0]?.message?.content || '';
+          if (rawText) {
+            orSuccess = true;
+            break;
+          }
+        } else {
+          let errText = await response.text();
+          try { const parsed = JSON.parse(errText); errText = parsed.error?.message || errText; } catch {}
+          lastOrErr = new Error(`OpenRouter API Error: ${response.status} - ${errText}`);
+          if (response.status === 404 || response.status === 400 || response.status === 429 || response.status === 503) continue;
+          throw lastOrErr;
+        }
+      }
+      if (!orSuccess && lastOrErr) throw lastOrErr;
+    }
+
+    if (!rawText || !rawText.trim()) {
+      throw new Error('The AI returned an empty response while reading this PDF.');
+    }
+
+    let jsonString = rawText;
+    const markdownMatch = rawText.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    if (markdownMatch) {
+      jsonString = markdownMatch[1];
+    } else {
+      const firstBrace = rawText.indexOf('{');
+      const lastBrace = rawText.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+        jsonString = rawText.substring(firstBrace, lastBrace + 1);
+      }
+    }
+
+    const parsed = JSON.parse(jsonString.trim());
+    const rawIdeas = Array.isArray(parsed?.ideas) ? parsed.ideas : (Array.isArray(parsed) ? parsed : []);
+
+    const normalizeKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const seenTitleKeys = new Set(existingTitles.map(normalizeKey).filter(Boolean));
+
+    const normalizedIdeas: PdfBriefIdea[] = [];
+    for (let idx = 0; idx < rawIdeas.length && normalizedIdeas.length < targetCount; idx++) {
+      const item = rawIdeas[idx];
+      if (!item || typeof item.srDescription !== 'string' || item.srDescription.trim().length <= 8) {
+        continue;
+      }
+      const title = String(item.title || item.keyword || `Brief Idea #${idx + 1}`).trim().slice(0, 64);
+      const titleKey = normalizeKey(title);
+      if (titleKey && seenTitleKeys.has(titleKey)) {
+        continue;
+      }
+      if (titleKey) seenTitleKeys.add(titleKey);
+
+      const rawMedium = String(item.mediumHint || '').toLowerCase();
+      const mediumHint: PdfBriefIdea['mediumHint'] = rawMedium.includes('3d') || rawMedium.includes('cgi')
+        ? '3D & CGI'
+        : rawMedium.includes('art') || rawMedium.includes('illust') || rawMedium.includes('vector') || rawMedium.includes('pattern')
+          ? 'Art & Illustration'
+          : 'Photography';
+      const keyword = String(item.keyword || title).trim().slice(0, 48);
+      normalizedIdeas.push({
+        id: crypto.randomUUID(),
+        title,
+        keyword,
+        mediumHint,
+        srDescription: item.srDescription.trim().slice(0, 400),
+        status: 'pending' as const,
+      });
+    }
+
+    if (normalizedIdeas.length === 0) {
+      throw new Error('No new standalone image concepts could be extracted from this PDF.');
+    }
+
+    return normalizedIdeas;
+  } catch (error: any) {
+    console.warn('PDF Brief Extraction Error:', error);
     const formatted = formatApiErrorMessage(error, provider);
     throw new Error(formatted);
   }
@@ -1795,7 +2179,7 @@ export const generateStockPrompts = async (
       let routeUnavailable = false;
       let serverErrMsg = '';
       try {
-        const response = await fetch('/api/gemini/generate', {
+        const response = await fetchWithTimeout('/api/gemini/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1803,7 +2187,7 @@ export const generateStockPrompts = async (
             systemPrompt,
             apiKey: finalKey
           })
-        });
+        }, 40000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.text?.trim() || '{"prompts":[]}';
@@ -1820,8 +2204,13 @@ export const generateStockPrompts = async (
           serverErrMsg = errData.error || `Gemini generation failed (${response.status})`;
         }
       } catch (e: any) {
-        routeUnavailable = true;
-        serverErrMsg = e?.message || 'Gemini generation route unreachable';
+        const errMsg = String(e?.message || '');
+        if (errMsg.toLowerCase().includes('timed out') || errMsg.includes('504')) {
+          serverErrMsg = errMsg;
+        } else {
+          routeUnavailable = true;
+          serverErrMsg = errMsg || 'Gemini generation route unreachable';
+        }
       }
 
       // Direct fallback ONLY when server proxy route is unavailable (e.g., static hosting) and user has a custom key
@@ -1830,15 +2219,21 @@ export const generateStockPrompts = async (
         let lastDirectErr: any = null;
         const isVertexKey = finalKey.startsWith('AQ.');
         const candidateModels = Array.from(
-          new Set([normalizedModel, 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'].filter(Boolean))
+          new Set(
+            (isVertexKey
+              ? [normalizedModel, 'gemini-2.5-flash', 'gemini-2.5-flash-lite']
+              : [normalizedModel, 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite']
+            ).filter(Boolean)
+          )
         );
         const standardEndpoint = (m: string) => `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(finalKey)}`;
         const vertexEndpoint = (m: string) => `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${m}:generateContent?key=${encodeURIComponent(finalKey)}`;
-        const endpoints = isVertexKey ? [vertexEndpoint, standardEndpoint] : [standardEndpoint, vertexEndpoint];
+        const endpoints = isVertexKey ? [vertexEndpoint] : [standardEndpoint];
 
         for (const buildUrl of endpoints) {
           let rateLimited = false;
           for (const m of candidateModels) {
+            if (isVertexKey && (m.startsWith('gemini-4-') || m === 'gemini-flash-latest')) continue;
             onAttempt?.({ provider: 'gemini', model: m, statusMessage: `GENERATING WITH ${m.toUpperCase()}...` });
             try {
               const isGemini4 = m.startsWith('gemini-4-');
@@ -1852,14 +2247,14 @@ export const generateStockPrompts = async (
               if (m.includes('2.5-flash') || m === 'gemini-flash-latest') {
                 generationConfig.thinkingConfig = { thinkingBudget: 0 };
               }
-              const directRes = await fetch(buildUrl(m), {
+              const directRes = await fetchWithTimeout(buildUrl(m), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   contents: [{ role: 'user', parts: [{ text: systemPrompt }] }],
                   generationConfig
                 })
-              });
+              }, 32000);
               if (directRes.ok) {
                 const directData = await directRes.json();
                 rawText = directData?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '{"prompts":[]}';
@@ -1908,7 +2303,7 @@ export const generateStockPrompts = async (
       let lastGroqErr: any = null;
       for (const m of groqCandidates) {
         onAttempt?.({ provider: 'groq', model: m, statusMessage: `GENERATING VIA GROQ (${m})...` });
-        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        const response = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${finalKey}`,
@@ -1921,7 +2316,7 @@ export const generateStockPrompts = async (
             top_p: 0.92,
             response_format: { type: 'json_object' }
           })
-        });
+        }, 35000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.choices?.[0]?.message?.content || '{"prompts":[]}';
@@ -1943,7 +2338,7 @@ export const generateStockPrompts = async (
       let lastMistralErr: any = null;
       for (const m of mistralCandidates) {
         onAttempt?.({ provider: 'mistral', model: m, statusMessage: `GENERATING VIA MISTRAL (${m})...` });
-        const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
+        const response = await fetchWithTimeout('https://api.mistral.ai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${finalKey}`,
@@ -1956,7 +2351,7 @@ export const generateStockPrompts = async (
             top_p: 0.92,
             response_format: { type: 'json_object' }
           })
-        });
+        }, 35000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.choices?.[0]?.message?.content || '{"prompts":[]}';
@@ -1981,7 +2376,7 @@ export const generateStockPrompts = async (
       let lastOrErr: any = null;
       for (const m of orCandidates) {
         onAttempt?.({ provider: 'openrouter', model: m, statusMessage: `GENERATING VIA OPENROUTER (${m})...` });
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        const response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${finalKey}`,
@@ -1993,7 +2388,7 @@ export const generateStockPrompts = async (
             temperature: 0.78,
             top_p: 0.92
           })
-        });
+        }, 35000);
         if (response.ok) {
           const data = await response.json();
           rawText = data.choices?.[0]?.message?.content || '{"prompts":[]}';

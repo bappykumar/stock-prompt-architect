@@ -63,3 +63,14 @@ export interface ApiKeyRecord {
   addedAt: number;
   errorMessage?: string;
 }
+
+export type PdfBriefIdeaStatus = 'pending' | 'analyzed' | 'generated';
+
+export interface PdfBriefIdea {
+  id: string;
+  title: string;
+  keyword: string;
+  mediumHint: 'Photography' | '3D & CGI' | 'Art & Illustration';
+  srDescription: string;
+  status: PdfBriefIdeaStatus;
+}
